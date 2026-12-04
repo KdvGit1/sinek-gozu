@@ -11,9 +11,9 @@ Tespitler bir kez çıkarılıp results/son_degerlendirme/<model>_<küme>.pt ola
 hesaplanmak istenirse modeller tekrar çalıştırılmaz).
 
 Kullanım:
-  py -3 tools/final_eval.py --fly agirliklar/uzun_75_termal.pt --yolo thermal --tag son_termal
+  py -3 tools/final_eval.py --fly agirliklar/M_t3_bud_termal.pt --yolo thermal --tag son_termal
   py -3 tools/final_eval.py --modality rgb640 --yolo rgb640 --fly agirliklar/uzun_80_rgb.pt --tag son_rgb
-  python tools/final_eval.py ... --limit 40 --tag _deneme          # hızlı deneme
+  py -3 tools/final_eval.py ... --limit 40 --tag _deneme          # hızlı deneme
 Çıktı: results/rapor/<tag>.{md,json,png}
 """
 from __future__ import annotations
@@ -28,16 +28,15 @@ from pathlib import Path
 import numpy as np
 import torch
 
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 # standart değerlendirme ayarı (rapordaki sayılar): komşu kolonlarla merkez + p² kod çözme, karo bindirmesi 0,5
 os.environ.setdefault("FLYBRAIN_DECODE", "merkez7p2")
 os.environ.setdefault("FLYBRAIN_OVERLAP", "0.5")
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-
 from flybrain.detection import DECODE_MODE, average_precision, decode, decode_cpu, match_flags, merge_tiles, merge_top  # noqa: E402
 from flybrain.model import HIZ75  # noqa: E402
-from tools.train_flybrain import (EVAL_OVERLAP, _EvalImages, build, dataset_of, drop_outside, list_images,  # noqa: E402
+from tools.train_flybrain import (EVAL_CHUNK, EVAL_OVERLAP, EVAL_SCALES, _EvalImages, build, dataset_of, drop_outside, list_images,  # noqa: E402
                                   load_boxes, tiler_for)
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -54,9 +53,12 @@ def log(msg):
 
 # ---------------------------------------------------------------------------- tespit toplama
 @torch.no_grad()
-def collect_fly(run_dir: Path, images, device, chunk=256):
-    """run_dir: eğitim klasörü (içinde best.pt) ya da sıkıştırılmış ağırlık dosyası (tools/agirlik.py, ör. agirliklar/*.pt)."""
-    if run_dir.is_file():
+def collect_fly(run_dir: Path, images, device, chunk=None, ikinci: str | None = None):
+    """ikinci (§101): aynı ileri geçişten ikinci bir kod çözme kipiyle de tespit üretir (ör. "taban"); döner
+    (pairs, meta, pairs_ikinci); ikinci yoksa eskisi gibi (pairs, meta). Ağ bir kez koşar, iki önbellek çıkar."""
+    import flybrain.detection as _det
+    chunk = EVAL_CHUNK if chunk is None else chunk                       # §110 A3 (FLYBRAIN_EVAL_CHUNK)
+    if run_dir.is_file():                                                # sıkıştırılmış ağırlık (tools/agirlik.py, agirliklar/*.pt)
         from tools.agirlik import yukle
         model = yukle(run_dir, device)
         ck = torch.load(run_dir, map_location="cpu", weights_only=False)
@@ -67,26 +69,51 @@ def collect_fly(run_dir: Path, images, device, chunk=256):
         model.load_state_dict(ck["model"])
     model.eval()
     pad = ck["args"].get("pad", "zero")
-    loader = torch.utils.data.DataLoader(_EvalImages(images, model.cfg.in_channels, tiler_for(model, pad)),
-                                         batch_size=None, num_workers=3)
-    out, pending, n = {}, [], 0
+    loader = torch.utils.data.DataLoader(_EvalImages(images, model.cfg.in_channels, tiler_for(model, pad), EVAL_SCALES),
+                                         batch_size=None, num_workers=3)                # §102: FLYBRAIN_MS çok ölçek
+    out, out2, pending, n = {}, {}, [], 0
+
+    def coz(o):
+        return (decode_cpu(o, model.eye, score_thr=0.01, max_det=100) if HIZ75 else     # §77: aynı sonuç, hızlı
+                [d.cpu() for d in decode(o, model.eye, score_thr=0.01, max_det=100)])
+
+    def birlestir(dets, hedef):
+        s = 0
+        for k, t, org, H, W, gts in pending:
+            td = dets[s:s + len(t)]
+            if org and len(org[0]) == 5:                                   # §102: çok ölçekli (evaluate ile aynı kural)
+                moved = []
+                for d, (oy, ox, sc, lo, hi) in zip(td, org):
+                    if len(d):
+                        d = d.clone()
+                        d[:, :4] /= sc
+                        sz = (d[:, 2] * d[:, 3]).clamp(min=0).sqrt()
+                        d = d[(sz >= lo) & (sz < hi)]
+                    moved.append(d)
+                td, org = moved, [(oy / sc, ox / sc) for oy, ox, sc, _, _ in org]
+            if HIZ75:                                                      # §77: önek NMS, aynı sonuç
+                m = merge_top(td, org, H, W, 0.5, 300, True)
+            else:
+                m = drop_outside(merge_tiles(td, org, 0.5), H, W)
+                m = m[m[:, 4].argsort(descending=True)][:300] if len(m) else m
+            s += len(t)
+            hedef[k] = (m, gts)
 
     def flush():
         tiles = torch.cat([p[1] for p in pending]).to(device)
-        dets = []
+        dets, dets2 = [], []
         for i in range(0, len(tiles), chunk):
             o = model(tiles[i:i + chunk])
-            dets += (decode_cpu(o, model.eye, score_thr=0.01, max_det=100) if HIZ75 else     # §77: aynı sonuç, hızlı
-                     [d.cpu() for d in decode(o, model.eye, score_thr=0.01, max_det=100)])
-        s = 0
-        for k, t, org, H, W, gts in pending:
-            if HIZ75:                                                      # §77: önek NMS, aynı sonuç
-                m = merge_top(dets[s:s + len(t)], org, H, W, 0.5, 300, True)
-            else:
-                m = drop_outside(merge_tiles(dets[s:s + len(t)], org, 0.5), H, W)
-                m = m[m[:, 4].argsort(descending=True)][:300] if len(m) else m
-            s += len(t)
-            out[k] = (m, gts)
+            dets += coz(o)
+            if ikinci:
+                asil, _det.DECODE_MODE = _det.DECODE_MODE, ikinci
+                try:
+                    dets2 += coz(o)
+                finally:
+                    _det.DECODE_MODE = asil
+        birlestir(dets, out)
+        if ikinci:
+            birlestir(dets2, out2)
         pending.clear()
 
     for item in loader:
@@ -97,7 +124,10 @@ def collect_fly(run_dir: Path, images, device, chunk=256):
             n = 0
     if pending:
         flush()
-    return [out[k] for k in range(len(images))], {"best_iter": ck["iter"], "train_hours": ck.get("train_sec", 0) / 3600}
+    meta = {"best_iter": ck["iter"], "train_hours": ck.get("train_sec", 0) / 3600}
+    if ikinci:
+        return [out[k] for k in range(len(images))], meta, [out2[k] for k in range(len(images))]
+    return [out[k] for k in range(len(images))], meta
 
 
 @torch.no_grad()
@@ -179,6 +209,9 @@ def main(argv=None) -> int:
             dec = f"_{DECODE_MODE}" if kind == "fly" and DECODE_MODE != "taban" else ""   # §50: kod çözme kipi anahtarda
             if kind == "fly" and EVAL_OVERLAP != 0.25:
                 dec += f"_ov{EVAL_OVERLAP:g}"                                                 # §55: bindirme de
+            ms = os.environ.get("FLYBRAIN_MS", "")
+            if kind == "fly" and ms:                                                          # §102: çok ölçek de
+                dec += "_ms" + ms.replace(":", "-").replace(",", "_")
             cf = CACHE / f"{safe}_{split}{dec}{'_lim' + str(args.limit) if args.limit else ''}.pt"
             keys = [str(p.relative_to(ROOT)) for p in images]
             cached = torch.load(cf, weights_only=False) if cf.is_file() and not args.no_cache else None
@@ -191,10 +224,27 @@ def main(argv=None) -> int:
                     log(f"{name} / {split}: önbellek farklı görüntü listesine ait, yeniden çıkarılıyor")
                 log(f"{name} / {split}: tespitler çıkarılıyor ({len(images)} görüntü)")
                 t = time.time()
-                # .pt ile biten ad: sıkıştırılmış ağırlık dosyası (ör. agirliklar/uzun_75_termal.pt); yoksa eğitim klasörü
-                yol = ROOT / name if name.endswith(".pt") else ROOT / "results" / "flybrain" / name
-                pairs, meta = (collect_fly(yol, images, device) if kind == "fly" else collect_yolo(args.yolo, images))
-                meta["sn_goruntu_basina"] = (time.time() - t) / len(images)
+                if kind == "fly":
+                    # §101: FLYBRAIN_IKINCI_DECODE=taban → aynı geçişten ikinci kod çözmenin önbelleği de (yoksa)
+                    m2 = os.environ.get("FLYBRAIN_IKINCI_DECODE", "")
+                    cf2 = None
+                    if m2 and m2 != DECODE_MODE:
+                        dec2 = ((f"_{m2}" if m2 != "taban" else "") + (f"_ov{EVAL_OVERLAP:g}" if EVAL_OVERLAP != 0.25 else "")
+                                + ("_ms" + ms.replace(":", "-").replace(",", "_") if ms else ""))
+                        cf2 = CACHE / f"{safe}_{split}{dec2}{'_lim' + str(args.limit) if args.limit else ''}.pt"
+                        if cf2.is_file() and torch.load(cf2, weights_only=False)[2] == keys:
+                            cf2 = None
+                    # .pt ile biten ad: sıkıştırılmış ağırlık dosyası (ör. agirliklar/M_t3_bud_termal.pt); yoksa eğitim klasörü
+                    yol = ROOT / name if name.endswith(".pt") else ROOT / "results" / "flybrain" / name
+                    r_ = collect_fly(yol, images, device, ikinci=m2 if cf2 is not None else None)
+                    pairs, meta, pairs2 = r_ if len(r_) == 3 else (*r_, None)
+                    meta["sn_goruntu_basina"] = (time.time() - t) / len(images)
+                    if cf2 is not None:
+                        torch.save((pairs2, dict(meta, kod_cozme=m2), keys), cf2)
+                        log(f"{name} / {split}: ikinci kod çözme ({m2}) önbelleğe yazıldı")
+                else:
+                    pairs, meta = collect_yolo(args.yolo, images)
+                    meta["sn_goruntu_basina"] = (time.time() - t) / len(images)
                 torch.save((pairs, meta, keys), cf)
             r, c = metrics(pairs, images)
             allres.setdefault(name, {})[split] = r

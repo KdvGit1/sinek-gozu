@@ -1,63 +1,73 @@
 # Sinek Gözü: Drosophila konnektomu topolojili drone insan tespiti
 
 Drone görüntülerinde (termal ve RGB) insan arayan, **yinelemeli ağırlık topolojisi gerçek bir sinek beyninden
-alınmış** küçük bir sinir ağı. Ağın iskeleti FlyWire v783 yetişkin *Drosophila* konnektomundan gelir: iki optik lob
+alınmış** bir sinir ağı. Ağın iskeleti FlyWire v783 yetişkin *Drosophila* konnektomundan gelir: iki optik lob
 ve onlardan girdi alan merkez beyin nöronları, **100.473 nöron ve 1.693.309 gerçek bağlantı**. Bağlantıların varlığı,
-yönü ve işareti (uyarıcı / baskılayıcı) sabittir. Öğrenilen yalnız hücre tipi düzeyindeki ölçekler, zaman sabitleri
-ve küçük bir okuma başlığıdır (termal modelde **43.975 parametre**; karşılaştırma için YOLOv8n ~3 milyon).
+yönü ve işareti (uyarıcı / baskılayıcı) sabittir. Öğrenilen yalnız hücre tipi düzeyindeki ölçekler, zaman sabitleri,
+küçük bir kodlayıcı ve küçük bir okuma başlığıdır. Omurgada evrişimli ağ (CNN) yoktur.
 
-Omurgada evrişimli ağ (CNN) yoktur. Görüntü, altıgen kolon ızgarasıyla (göz başına 796 kolon, kolon başına 8×8 piksel)
-iki göze ayrılır, lamina ve fotoreseptörlere girer, sinyal konnektom üzerinde 10 zaman adımı yayılır ve her kolonda
-"burada insan var mı, kutu nerede" okunur.
+**v1.1.0'daki termal son model (`M_t3_bud`) “büyüyen çok ölçekli beyin”dir:** bu sinek beyninin beş kopyası. Eğitim tek
+kopyayla başlar; doğrulama başarımı her durakladığında öğrenme oranı düşürülmek yerine sıfırdan başlatılan yeni bir kopya
+eklenir ve eski kopyalar dondurulur. Kopyalardan biri görüntüye iki kat uzaktan bakar (aynı merkezli, iki kat geniş alan,
+yarıya küçültülmüş); kopyaların çıktıları öğrenilen kapılarla birleşir. Toplam **204.519 öğrenilen parametre** (YOLOv8n ~3,1
+milyon). Her kopyada görüntü altıgen kolon ızgarasıyla (göz başına 796 kolon, kolon başına 4×4 piksel) iki göze ayrılır,
+lamina ve fotoreseptörlere girer, sinyal konnektom üzerinde 10 zaman adımı yayılır ve her kolonda "burada insan var mı,
+kutu nerede" okunur.
 
-> **English summary.** A person detector for drone imagery (thermal and RGB) whose recurrent weight graph is the
-> FlyWire v783 *Drosophila* connectome (both optic lobes plus downstream central-brain neurons: 100,473 neurons,
-> 1.69 M connections). Connectivity, direction and sign are fixed; only cell-type-level gains, time constants and a
-> small readout are trained (~44 k parameters, no CNN backbone). The fly wiring is decisive: with the same recipe,
-> a degree-preserving random topology scores 0.000 mAP50. The model is still far behind YOLOv8n (see table below).
-> Code comments and docs are in Turkish; `§` numbers in comments refer to the project's research log (not included).
+> **English summary.** A person detector for drone imagery whose recurrent weight graph is the FlyWire v783 *Drosophila*
+> connectome (both optic lobes plus downstream central-brain neurons: 100,473 neurons, 1.69 M connections). Connectivity,
+> direction and sign are fixed; only cell-type-level gains, time constants, a small encoder and a small readout are
+> trained (no CNN backbone). The v1.1.0 thermal model is a *growing multi-scale brain*: five copies of this brain, added one
+> at a time during training whenever validation performance plateaued, one of them looking at the scene from twice the
+> distance; outputs are merged by learned gates (204,519 learned parameters). It reaches 0.083 test mAP50 (95% CI
+> 0.074–0.094) versus 0.465 for YOLOv8n. With the same recipes, degree-preserving random topologies score ~0: the fly
+> wiring is decisive. Code comments and docs are in Turkish; `§` numbers refer to the project's research log (not included).
 
 ## Sonuçlar
 
-Aynı ölçüm koduyla (`tools/final_eval.py`), mAP50 (IoU ≥ 0,5). Val kümesi model seçimi için, test kümesi yalnız son
-modellerde bir kez kullanıldı.
+Aynı ölçüm koduyla (`tools/final_eval.py`), mAP50 (IoU ≥ 0,5). Val kümesi model seçimi için kullanıldı; test kümesi
+hiçbir ayar kararında kullanılmadı, yalnız aday son modeller ölçüldü.
 
-| Model | Modalite | Val mAP50 | Test mAP50 | Eğitilen parametre |
+| Model | Modalite | Val mAP50 | Test mAP50 [%95 aralık] | Öğrenilen parametre |
 |---|---|---|---|---|
-| **Sinek gözü `uzun_75`** | termal | 0,124 | 0,055 | 43.975 |
-| YOLOv8n (ön eğitimli, aynı veri) | termal | 0,518 | 0,272 | ~3,0 M |
-| Aynı tarif, rastgele topoloji (16k it) | termal | 0,000 | 0,000 | 43.975 |
-| Aynı tarif, sinek topolojisi (16k it) | termal | 0,099 | 0,050 | 43.975 |
-| **Sinek gözü `uzun_80_rgb`** (termalden aktarım) | RGB (uzun kenar 640) | 0,165 | 0,034 | 52.167 |
-| YOLOv8n (ön eğitimli, aynı veri) | RGB (uzun kenar 640) | 0,500 | 0,178 | ~3,0 M |
+| **Sinek gözü `M_t3_bud`** (5 kopya, çok ölçekli) | termal | 0,245 | **0,083** [0,074; 0,094] | 204.519 |
+| Sinek gözü `uzun_75` (v1.0.0, tek kopya) | termal | 0,124 | 0,055 [0,048; 0,063] | 43.975 |
+| YOLOv8n (COCO ön eğitimli, aynı train kümesi) | termal | 0,558 | 0,465 [0,448; 0,481] | ~3,1 M |
+| Rastgele topoloji (aynı tarifler, dört farklı eğitim) | termal | ~0,00 | ~0,00 | aynı |
+| **Sinek gözü `uzun_80_rgb`** (tek kopya, termalden aktarım) | RGB (uzun kenar 640) | 0,165 | 0,034 | 52.167 |
+| YOLOv8n (aynı RGB train kümesi) | RGB (uzun kenar 640) | 0,500 | 0,178 | ~3,1 M |
 
-Termal sette alt kırılım (val / test mAP50): HIT-UAV 0,409 / 0,426 (YOLO 0,916 / 0,933), RGBTDronePerson val 0,175
-(YOLO 0,653), BIRDSAI val 0,024 (YOLO 0,019), WiSARD val 0,000 / test 0,035 (YOLO 0,069 / 0,094). Gevşek ölçütte
-(AP@IoU 0,3) termal test 0,222 (YOLO 0,461): model insanların yerini çoğu zaman buluyor, kutuyu oturtmakta zorlanıyor.
+Termal test, set başına (mAP50): BIRDSAI 0,010 (YOLO 0,079), HIT-UAV 0,526 (0,879), WiSARD 0,061 (0,612). Gevşek ölçütte
+(AP@IoU 0,3) termal test 0,220 (YOLO 0,627); sıkı ölçütte (AP@0,5:0,95) 0,025 (0,247): model insanların yerini çoğu zaman
+buluyor, kutuyu oturtmakta zorlanıyor. Aralıklar test görüntülerinin bootstrap'ıyladır, eğitim tohumu belirsizliğini içermez.
 
-**Dürüst özet:** Sinek gözü YOLOv8n'in termalde val'de ~%24'ü, testte ~%20'si düzeyinde; RGB'de %33 / %19. Güçlü
-yanı, ~70 kat az parametreyle ve sabit biyolojik kablolamayla bu düzeye çıkması ve aynı tarifle rastgele kablolamanın
-hiç öğrenememesi. Zayıf yanları: kutu yerleştirme, alan kayması (val → test düşüşü büyük), hız (RTX 3060'ta görüntü
-başına ~0,10 sn; YOLOv8n ~0,01 sn). Tek tohum; val mAP50'de tohumlar arası gürültü yaklaşık ±0,02.
+**Dürüst özet:** sinek gözü termal testte YOLOv8n'in %18'i düzeyinde. Güçlü yanı, ~15 kat az öğrenilen parametreyle ve sabit
+biyolojik kablolamayla bu düzeye çıkması ve aynı tariflerle rastgele kablolamanın hiç öğrenememesi. Zayıf yanları: kutu
+yerleştirme, 48 pikselden büyük insanlar (hiç bulunmuyor), hız (RTX 3060'ta görüntü başına ~1,1 sn; YOLOv8n ~0,03 sn).
+Tek tohum; val mAP50'de tohumlar arası gürültü yaklaşık ±0,02.
 
 ## Depo içeriği
 
 ```
-flybrain/            model: konnektom yükleme, altıgen göz, sinek RNN'i, tespit / kod çözme, video çekirdeği
+flybrain/            model: konnektom yükleme, altıgen göz, sinek RNN'i, tespit / kod çözme, video çekirdeği,
+                     kopya yapısı (buyume.py) ve ölçek görünümleri (olcek.py)
 tools/
   tespit.py          görüntü / klasör üzerinde tespit (sıkıştırılmış ağırlıkla)
   agirlik.py         sıkıştırılmış ağırlık: dışa aktar, yükle, doğrula
-  train_flybrain.py  eğitim
+  train_flybrain.py  eğitim (tek kopya ve büyüyen çok ölçekli beyin)
+  kopya_buda_111.py  eğitimden sonra kopya budaması (eğitimsiz, val'de geri doğru eleme)
   final_eval.py      val / test değerlendirmesi (sinek ve YOLO aynı ölçümle)
   train_baseline.py  YOLOv8n karşılaştırma modeli
   convert_to_yolo.py, rgb640_hazirla.py           veri setlerini ortak YOLO biçimine çevirme
   download_connectome.py, build_connectome.py, build_bilateral.py   konnektomu FlyWire'dan baştan kurma
   train_video.py, video_bolme.py, visdrone_vid_hazirla.py, video_val_yolo.py   video uyum eğitimi (deneysel)
-  olcum_95_son_model.py   son modelin iç ölçümleri (etkinlik dalgası, ablasyon, adım taraması, hız)
+  olcum_95_son_model.py   tek kopyalı modelin iç ölçümleri (etkinlik dalgası, ablasyon, adım taraması, hız)
 tests/               birim ve eşdeğerlik testleri (betik olarak çalışır)
-configs/datasets.yaml   veri dönüştürme ayarları (sınıf eşleme, bölme, lisans politikası)
-data/connectome/processed/   işlenmiş konnektom (bi_ol_merkez_thr5: son model; right_ol_thr5: tek lob, testler)
-agirliklar/          son modellerin sıkıştırılmış ağırlıkları (uzun_75_termal.pt, uzun_80_rgb.pt)
+configs/datasets.yaml        veri dönüştürme ayarları (sınıf eşleme, bölme, lisans politikası)
+configs/olcek_plani_termal.json   termal train kümesinin insan boyu dağılımından hesaplanan kopya yerleşimi
+configs/tavan_rtx3060.json        bellek tavanı ölçümü (RTX 3060 12 GB; büyüme kuralı bunu aşmaz)
+data/connectome/processed/   işlenmiş konnektom (bi_ol_merkez_thr5: son modeller; right_ol_thr5: tek lob, testler)
+agirliklar/          sıkıştırılmış ağırlıklar (M_t3_bud_termal.pt: termal son model; uzun_75_termal.pt; uzun_80_rgb.pt)
 veri_setlerini_indir.bat     veri setlerini indirip açan Windows betiği
 ```
 
@@ -76,26 +86,26 @@ PyTorch'u GPU'nuza uygun komutla https://pytorch.org adresinden kurun. Çıkarı
 Eğitim verisi gerekmez; işlenmiş konnektom depoda hazır.
 
 ```bash
-py -3 tools/tespit.py agirliklar/uzun_75_termal.pt termal_goruntu.jpg --cikis tespitler --esik 0.3
+py -3 tools/tespit.py agirliklar/M_t3_bud_termal.pt termal_goruntu.jpg --cikis tespitler --esik 0.46
 py -3 tools/tespit.py agirliklar/uzun_80_rgb.pt rgb_klasoru/ --cikis tespitler
 ```
 
-Her görüntü için kutuları çizilmiş bir `.jpg` ve YOLO biçiminde `.txt` (`0 xc yc w h skor`) yazılır. Termal model gri
-tonlu termal görüntü bekler; RGB modeli uzun kenarı 640 piksele küçültülmüş görüntülerle eğitildiği için büyük
-görüntüler 640'a küçültülerek işlenir.
+Her görüntü için kutuları çizilmiş bir `.jpg` ve YOLO biçiminde `.txt` (`0 xc yc w h skor`) yazılır. 0,46 eşiği, termal
+test kümesinde görüntü başına ortalama bir yanlış alarm veren eşiktir. Termal model gri tonlu termal görüntü bekler; RGB
+modeli uzun kenarı 640 piksele küçültülmüş görüntülerle eğitildiği için büyük görüntüler 640'a küçültülerek işlenir.
 
 Python'dan:
 
 ```python
 from tools.agirlik import yukle
-model = yukle("agirliklar/uzun_75_termal.pt", "cuda")    # değerlendirme kipinde FlyEyeDetector
+model = yukle("agirliklar/M_t3_bud_termal.pt", "cuda")    # değerlendirme kipinde model (5 kopyalı KopyaBeyin)
 ```
 
 ### Sıkıştırılmış ağırlıklar
 
-Eğitim kontrol noktası (`best.pt`) konnektomdan türetilen sabit tamponlar yüzünden ~111 MB'tır. `agirliklar/*.pt`
-yalnız öğrenilen parametreleri ve eğitim ayarlarını tutar (~0,2 MB); tamponlar yüklemede işlenmiş konnektomdan
-yeniden kurulur. İki yolla kurulan modelin çıktıları birebir aynıdır:
+Eğitim kontrol noktası (`best.pt`) konnektomdan türetilen sabit tamponlar yüzünden kopya başına ~111 MB'tır.
+`agirliklar/*.pt` yalnız öğrenilen parametreleri ve eğitim ayarlarını tutar (termal son model 0,8 MB); tamponlar
+yüklemede işlenmiş konnektomdan yeniden kurulur. İki yolla kurulan modelin çıktıları birebir aynıdır:
 
 ```bash
 py -3 tools/agirlik.py disa-aktar results/flybrain/<koşu>/best.pt agirliklar/<ad>.pt
@@ -128,7 +138,7 @@ karelik etiket kayması düzeltilir).
 ## Değerlendirme
 
 ```bash
-py -3 tools/final_eval.py --fly agirliklar/uzun_75_termal.pt --yolo thermal --tag son_termal
+py -3 tools/final_eval.py --fly agirliklar/M_t3_bud_termal.pt --yolo thermal --tag son_termal
 py -3 tools/final_eval.py --modality rgb640 --yolo rgb640 --fly agirliklar/uzun_80_rgb.pt --tag son_rgb
 ```
 
@@ -140,30 +150,41 @@ değerlendirme için `--yolo ""`. Standart kod çözme ayarı (`FLYBRAIN_DECODE=
 
 ## Eğitim
 
-Termal son model (`uzun_75`, sıfırdan, ~9,75 saat saf eğitim süresi, RTX 3060):
+Termal son model (`M_t3_bud`): sıfırdan, büyüyen çok ölçekli beyin, 45 saatlik eğitim süresi bütçesi (RTX 3060), ardından
+eğitimsiz kopya budaması.
 
 ```bash
-py -3 tools/train_flybrain.py --modality thermal --patch 8 --threshold 5 --readout voltage --reg-mode center \
+py -3 tools/train_flybrain.py --modality thermal --patch 4 --threshold 5 --readout voltage --reg-mode center \
   --pad replicate --adapt column --photo-aug --hard-neg 0.2 --bridge 0 --head-hidden 0 --merkez \
   --okuma-fotoreseptorsuz --lamina-girisi --agirlik-norm l2 --aktivasyon sat --init-gain 2.0 \
   --iki-lob --gorus A --superpozisyon --mikrosakkad 4 --modulator --stp --head-context hex7d --set-us 0.5 \
   --lr 3e-4 --warmup 1000 --alpha-lr-mult 3 --plato 3 --plato-taban 0.0625 --ema 0.9995 \
-  --eval-every 4000 --eval-images 800 --mine-every 5000 --workers 3 \
-  --iters 1000000000 --toplam-saat 9.75 --final-splits= --seed 3 --name uzun_75
+  --olcek-duzey 1:1 --pos-frac 0.35 --eval-every 8000 --eval-images 800 --mine-every 5000 --workers 3 \
+  --olcek-plani configs/olcek_plani_termal.json --sifirdan-kopya --kopya-sigma 0 --buyume-dongu \
+  --dongu-kural sabir --dongu-sabir 3 --dondur-en-iyi --olcek-kapi sigmoid \
+  --iters 1000000000 --toplam-saat 45 --final-splits= --seed 3 --name M_t3
+py -3 tools/kopya_buda_111.py --kosu M_t3 --cikti M_t3_bud    # val'de geri doğru eleme (1/3 ölçekli kopya söküldü)
 ```
 
-RGB son model (`uzun_80_rgb`): aynı komut, `--modality rgb640 --init-from agirliklar/uzun_75_termal.pt --name
-uzun_80_rgb` ile (termal kodlayıcının ilk katmanı üç kanala /3 ile genişletilir). En iyi RGB kontrol noktası 80.000.
-iterasyondaydı; tarif ~16.000 iterasyondan sonra büyük ölçüde doyuyor.
+Büyüme kuralı: her 8.000 iterasyonda val800 ölçülür; son üç ölçümde yeni en iyi yoksa planın sıradaki ölçeğinde (1/1, 1/2,
+1/3, ardından 1/1'ler) sıfırdan bir kopya eklenir, eski kopyalar o yapının en iyi ağırlıklarında donar. Henüz onu görecek göz
+yokken büyük insanlar (1,5 · 16 · en büyük ölçek pikselinden büyükler) kayıpta yok sayılır. Kopya eklemek bellek tavanına
+bağlıdır: eğitim kodu ölçülmüş bir tavan dosyası bekler (varsayılan `results/flybrain/h101/tavan.json`; yoksa kopya eklenmez).
+Geliştirmede RTX 3060 12 GB için ölçülen dosya `configs/tavan_rtx3060.json`'dur; kullanmak için ortamda
+`FLYBRAIN_TAVAN=configs/tavan_rtx3060.json` verin (başka bir GPU'da tavanı yeniden ölçmeniz önerilir).
 
-Kayıtlar `results/flybrain/<ad>/` altına yazılır (`egitim.log`, `log.csv`, `best.pt`, `last.pt`); kesintide aynı
-komut `--resume` ile kaldığı yerden sürer. Rastgele topoloji kontrolü için `--topology random`.
+Tek kopyalı v1.0.0 termal modeli (`uzun_75`) aynı tarifin `--patch 8`, `--pos-frac` varsayılanı, büyümesiz ve 9,75 saatlik
+hâlidir; RGB son modeli (`uzun_80_rgb`) onun `--modality rgb640 --init-from agirliklar/uzun_75_termal.pt` ile sürdürülmüş
+hâlidir (termal kodlayıcının ilk katmanı üç kanala /3 ile genişletilir).
+
+Kayıtlar `results/flybrain/<ad>/` altına yazılır (`egitim.log`, `log.csv`, `olaylar.csv`, `best.pt`, `last.pt`); kesintide
+aynı komut `--resume` ile kaldığı yerden sürer. Rastgele topoloji kontrolü için `--topology random`.
 
 Bayrakların kısa anlamı: `--iki-lob --gorus A` iki optik lob ve iki göz; `--superpozisyon` R1–6 fotoreseptörlerinin
 nöral süperpozisyonu; `--lamina-girisi` FlyWire'da eksik kalan retina → lamina sinapslarının yerine kodlayıcının L1–L3'e
-de girmesi; `--stp` işaretli kısa süreli sinaptik plastisite; `--modulator` modülatör nöronlar; `--mikrosakkad 4` eğitimde
-küçük göz kaymaları; `--head-context hex7d` okumada altıgen komşu kolonlar; `--set-us 0.5` veri setleri arası örnekleme
-dengesi.
+de girmesi; `--stp` işaretli kısa süreli sinaptik plastisite; `--modulator` modülatör nöronlar; `--head-context hex7d`
+okumada altıgen komşu kolonlar; `--set-us 0.5` veri setleri arası örnekleme dengesi; `--pos-frac 0.35` insanlı karo oranı;
+`--olcek-plani … --buyume-dongu` büyüyen çok ölçekli beyin.
 
 ## Testler
 
@@ -174,6 +195,7 @@ py -3 tests/test_bilateral.py
 py -3 tests/test_faz1.py
 py -3 tests/test_stp.py
 py -3 tests/test_rgb79.py
+py -3 tests/test_son_model.py
 ```
 
 Veri seti gerektirmezler (işlenmiş konnektom ve `agirliklar/` yeterli).
@@ -185,7 +207,7 @@ Veri seti gerektirmezler (işlenmiş konnektom ve `agirliklar/` yeterli).
 ```bash
 py -3 tools/download_connectome.py                 # FlyWire v783 (Codex) tabloları, data/connectome/flywire_783/
 py -3 tools/build_connectome.py --thresholds 5     # right_ol_thr5 (tek optik lob)
-py -3 tools/build_bilateral.py --thresholds 5      # bi_ol_merkez_thr5 (iki optik lob + merkez beyin; son model)
+py -3 tools/build_bilateral.py --thresholds 5      # bi_ol_merkez_thr5 (iki optik lob + merkez beyin; son modeller)
 ```
 
 Sinaps eşiği 5; ağırlıklar hücre tipi çifti başına paylaşılan tek bir ölçekle (α) öğrenilir, işaret hücre tipinin

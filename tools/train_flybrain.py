@@ -41,7 +41,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from flybrain.detection import (BilateralTargets, TargetBuilder, average_precision, box_iou, decode, decode_cpu,  # noqa: E402
-                                detection_loss, match, match_flags, merge_tiles, merge_top)
+                                detection_loss, match, match_flags, merge_tiles, merge_top, yumusak_isi)
 from flybrain.eye import Tiler  # noqa: E402
 from flybrain.model import HIZ75, FlyEyeDetector, ModelConfig  # noqa: E402
 
@@ -67,6 +67,8 @@ def list_images(modality: str, split: str) -> list[Path]:
 
 def label_path(img: Path) -> Path:
     parts = list(img.parts)
+    if "images" not in parts:                                     # §105: ham etiketsiz kare (ör. WiSARD klasörü) → etiket yok
+        return img.with_suffix(".etiket_yok")
     i = len(parts) - 1 - parts[::-1].index("images")
     parts[i] = "labels"
     return Path(*parts).with_suffix(".txt")
@@ -132,11 +134,17 @@ class TileDataset(torch.utils.data.Dataset):
     def __init__(self, images: list[Path], channels: int, eye_hw, inscribed, per_image: int, pos_frac: float,
                  seed: int, pad_mode: str = "zero", targets: TargetBuilder | None = None,
                  scale_aug: tuple[float, float] | None = None, size_balance: bool = False, photo_aug: bool = False,
-                 hard_pool: str | None = None, hard_frac: float = 0.0):
+                 hard_pool: str | None = None, hard_frac: float = 0.0, olcek_duzey=None, tatli=None, ust_kural="yoksay",
+                 kopya_p: float = 0.0, kopya_setler_arasi: bool = False, ogretmen: str | None = None,
+                 kd_min_skor: float = 0.0, olcekler=None, kapsam_dosya: str | None = None, olcek_u: float = 16.0,
+                 kapsam_kat: float = 1.5):
         """scale_aug (H1): görüntü karo kesilmeden önce rastgele s ∈ [lo, hi] (log-düzgün) ile ölçeklenir.
         size_balance (H1): pozitif karo için insan, boyutun kareköküyle orantılı olasılıkla seçilir (büyükler daha sık).
         photo_aug (H2): karo başına rastgele gama / kontrast / parlaklık.
-        hard_pool / hard_frac (H5): zor negatif havuzu dosyası (ana süreç yazar); karoların hard_frac'ı oradan."""
+        hard_pool / hard_frac (H5): zor negatif havuzu dosyası (ana süreç yazar); karoların hard_frac'ı oradan.
+        olcek_duzey / tatli / ust_kural (§102 H78, SNIP): görüntü olasılıkla s ∈ düzeyler'e alan ortalamasıyla küçültülür;
+        küçültülmüş pikselde √(h·w) ∈ tatli = [lo, hi] olan insanlar pozitif, lo altı "yok say", hi üstü ust_kural
+        ("yoksay" ya da "negatif": kutu silinir, insanın parçası bu ölçekte insan değildir)."""
         self.images, self.channels, self.pad_mode = images, channels, pad_mode
         self.scale_aug, self.size_balance, self.photo_aug = scale_aug, size_balance, photo_aug
         self.hard_pool, self.hard_frac = hard_pool, hard_frac
@@ -146,9 +154,42 @@ class TileDataset(torch.utils.data.Dataset):
         self.per_image, self.pos_frac, self.seed = per_image, pos_frac, seed
         self.targets = targets
         self._rng = None
+        self.olcek_duzey, self.tatli, self.ust_kural = olcek_duzey, tatli, ust_kural
+        self.kopya_p, self.kopya_setler_arasi = kopya_p, kopya_setler_arasi      # §105 H87
+        self._set_idx = None
+        self.kd_min_skor = kd_min_skor                                            # §107: etiketli karede öğretmen skoru alt sınırı
+        self.ogretmen, self._ogr = ogretmen, None                                 # §105 H88: öğretmen dosyası (işçide yüklenir)
+        # §111 çok ölçek: karo = ana karo + aynı merkezli ölçek görünümleri (kanal boyunca). Hedef: bütün boylar ana ızgarada; henüz onu görecek göz
+        # yokken büyük insanlar "yok say" (eğitime özgü, kullanıcı 20.11): boy > kapsam_kat · u · (var olan en büyük k) → yok say. En büyük k'yi ana
+        # süreç kapsam_dosya'ya yazar (büyümede değişir; kalıcı işçiler dosyanın değiştiğini görünce yeniden okur).
+        self.olcekler = [int(k) for k in olcekler] if olcekler else []
+        self.kapsam_dosya, self.olcek_u, self.kapsam_kat = kapsam_dosya, olcek_u, kapsam_kat
+        self._kapsam, self._kapsam_mtime = 1, None
+        if self.olcekler and kopya_p > 0:
+            raise ValueError("§111 çok ölçekte yapıştırma (kopya_p) kapalı olmalı: yapıştırılan insan uzak görünümlerde olmazdı")
 
     def __len__(self):
         return len(self.images)
+
+    def _kapsam_px(self) -> float:
+        """§111: var olan en büyük bakış ölçeği k (kapsam_dosya; yoksa 1) → bu boydan büyük insanlar yok sayılır."""
+        f = getattr(self, "kapsam_dosya", None)
+        if f:
+            try:
+                mt = os.stat(f).st_mtime
+                if mt != self._kapsam_mtime:
+                    self._kapsam = int(json.loads(Path(f).read_text(encoding="utf-8"))["kmax"])
+                    self._kapsam_mtime = mt
+            except (OSError, ValueError, KeyError):
+                pass
+        return self.kapsam_kat * self.olcek_u * self._kapsam
+
+    def _kes(self, img, oy, ox):
+        """Karo (§111: + ölçek görünümleri, kanal boyunca)."""
+        if getattr(self, "olcekler", None):
+            from flybrain.olcek import olcek_gorunumleri
+            return olcek_gorunumleri(img, oy, ox, self.eh, self.ew, self.olcekler, self.pad_mode)
+        return crop(img, oy, ox, self.eh, self.ew, self.pad_mode)
 
     def rng(self) -> random.Random:
         """Süreç başına tek üreteç: kalıcı işçilerde de her epoch farklı karolar kesilir."""
@@ -157,10 +198,92 @@ class TileDataset(torch.utils.data.Dataset):
             self._rng = random.Random(hash((self.seed, info.seed if info else torch.initial_seed())))
         return self._rng
 
+    def _tatli_ayir(self, boxes):
+        """§102 H78: (pozitif kutular, yok say kutuları)."""
+        lo, hi = self.tatli
+        if not len(boxes):
+            return boxes, boxes
+        sz = torch.sqrt(boxes[:, 2] * boxes[:, 3])
+        poz = (sz >= lo) & (sz <= hi)
+        ign = (sz < lo) | ((sz > hi) & (self.ust_kural == "yoksay"))
+        return boxes[poz], boxes[ign]
+
+    def _ogr_tespit(self, path):
+        """§105 H88: (öğretmen tespitleri [K, 5] görüntü koordinatında, etiketsiz mi)."""
+        if self._ogr is None:
+            d = torch.load(self.ogretmen, weights_only=False)
+            self._ogr = (d["tespit"], set(d["etiketsiz"]))
+        k = str(Path(path).relative_to(ROOT)).replace("\\", "/")
+        t = self._ogr[0].get(k)
+        return (t.float() if t is not None else torch.zeros(0, 5)), k in self._ogr[1]
+
+    def _kopya_kaynak(self, i, img, boxes, rng):
+        """§105 H87: yapıştırılacak bir insan kesiti (görüntü, kutu). Önce aynı görüntü, yoksa aynı set (ya da her set)."""
+        if len(boxes) and rng.random() < 0.5:
+            return img, boxes[rng.randrange(len(boxes))]
+        if self._set_idx is None:
+            self._set_idx = {}
+            for j, q in enumerate(self.images):
+                self._set_idx.setdefault(dataset_of(q), []).append(j)
+        havuz = range(len(self.images)) if self.kopya_setler_arasi else self._set_idx[dataset_of(self.images[i])]
+        for _ in range(4):
+            j = havuz[rng.randrange(len(havuz))]
+            im2, bx2 = load_image_boxes(self.images[j], self.channels)
+            if len(bx2):
+                return im2, bx2[rng.randrange(len(bx2))]
+        return None, None
+
+    def _yapistir(self, t, b, i, img, boxes, rng):
+        """§105 H87: karoya 1–3 insan kesiti (kutu + 2 px pay, kenarı yumuşatılmış; kenar ortalaması hedef konuma
+        eşitlenir) çakışmayan rastgele konumlara yapıştırılır; kutular b'ye eklenir. t, b karo koordinatında."""
+        t = t.clone()
+        yeni = []
+        for _ in range(rng.randint(1, 3)):
+            src, kutu = self._kopya_kaynak(i, img, boxes, rng)
+            if src is None:
+                break
+            y, x, h, w = kutu.tolist()
+            if h < 3 or w < 3:
+                continue
+            _, H_, W_ = src.shape
+            y0, x0 = max(0, int(y) - 2), max(0, int(x) - 2)
+            y1, x1 = min(H_, int(math.ceil(y + h)) + 2), min(W_, int(math.ceil(x + w)) + 2)
+            ph, pw = y1 - y0, x1 - x0
+            if ph < 5 or pw < 5 or ph >= self.eh or pw >= self.ew:
+                continue
+            yama = src[:, y0:y1, x0:x1]
+            for _d in range(5):
+                ty, tx = rng.randint(0, self.eh - ph), rng.randint(0, self.ew - pw)
+                aday = torch.tensor([[ty + (y - y0), tx + (x - x0), h, w]])
+                mevcut = torch.cat([b] + yeni) if (len(b) or yeni) else torch.zeros(0, 4)
+                if not len(mevcut) or float(box_iou(aday, mevcut).max()) < 0.05:
+                    break
+            else:
+                continue
+            yy = torch.arange(ph, dtype=torch.float32)
+            xx = torch.arange(pw, dtype=torch.float32)
+            kenar = torch.minimum(torch.minimum(yy, ph - 1 - yy)[:, None], torch.minimum(xx, pw - 1 - xx)[None])
+            a = (kenar / 2).clamp(max=1)                                  # 2 px yumuşak kenar
+            hedef = t[:, ty:ty + ph, tx:tx + pw]
+            kb = a < 1
+            fark_ = (hedef[:, kb].mean(1) - yama[:, kb].mean(1))[:, None, None] if kb.any() else 0
+            t[:, ty:ty + ph, tx:tx + pw] = a * (yama + fark_).clamp(0, 1) + (1 - a) * hedef
+            yeni.append(aday)
+        if yeni:
+            b = torch.cat([b] + yeni) if len(b) else torch.cat(yeni)
+        return t, b
+
     def _load(self, i, rng):
         img = load_image(self.images[i], self.channels)
         _, H, W = img.shape
         boxes = load_boxes(self.images[i], H, W)
+        if getattr(self, "olcek_duzey", None):                     # §102 H78: ayrık ölçek düzeyi
+            s = rng.choices([d for d, _ in self.olcek_duzey], weights=[w for _, w in self.olcek_duzey])[0]
+            if s != 1:
+                nh, nw = max(8, round(H * s)), max(8, round(W * s))
+                img = torch.nn.functional.interpolate(img[None], size=(nh, nw), mode="area")[0]
+                boxes = boxes * torch.tensor([nh / H, nw / W, nh / H, nw / W])
+            return img, boxes
         sa = getattr(self, "scale_aug", None)
         if sa:
             s = math.exp(rng.uniform(math.log(sa[0]), math.log(sa[1])))
@@ -193,14 +316,43 @@ class TileDataset(torch.utils.data.Dataset):
     def __getitem__(self, i):
         rng = self.rng()
         img, boxes = self._load(i, rng)
+        if getattr(self, "olcekler", None):                         # §111: kapsam = yok say sınırı (alt sınır yok)
+            self.tatli, self.ust_kural = (0.0, self._kapsam_px()), "yoksay"
+        tat = getattr(self, "tatli", None)
+        ign = None
+        if tat:                                                       # §102 H78
+            boxes, ign = self._tatli_ayir(boxes)
+        ogr = getattr(self, "ogretmen", None)
+        od = None
+        if ogr:                                                       # §105 H88
+            od, etk = self._ogr_tespit(self.images[i])
+            if etk:                                                   # etiketsiz kare: öğretmen ≥ 0,5 pozitif, 0,2–0,5 yok say
+                boxes = od[od[:, 4] >= 0.5][:, :4]
+                ign = od[(od[:, 4] >= 0.2) & (od[:, 4] < 0.5)][:, :4]
+                od = torch.zeros(0, 5)                                # etiketsizde yumuşak hedef ayrıca yok
+            elif getattr(self, "kd_min_skor", 0.0) > 0 and len(od):       # §107: düşük skorlu öğretmen tespitleri yumuşak hedefe girmez
+                od = od[od[:, 4] >= self.kd_min_skor]
+                if ign is None:
+                    ign = torch.zeros(0, 4)
+            elif ign is None:
+                ign = torch.zeros(0, 4)
+        tat = tat or ogr                                              # yok say yolu (H78 ya da öğretmen) açık
         _, H, W = img.shape
-        tiles, tboxes = [], []
+        tiles, tboxes, tign, tsoft = [], [], [], []
         pool = self._hard_entries()
         for _ in range(self.per_image):
-            src_img, src_boxes = img, boxes
+            src_img, src_boxes, src_ign, src_od = img, boxes, ign, od
             if pool and rng.random() < self.hard_frac:              # H5: zor negatifin etrafından karo
                 j, cy, cx = pool[rng.randrange(len(pool))]
                 src_img, src_boxes = load_image_boxes(self.images[j], self.channels)   # havuz orijinal koordinatta
+                if getattr(self, "tatli", None):
+                    src_boxes, src_ign = self._tatli_ayir(src_boxes)
+                elif ogr:
+                    src_ign = torch.zeros(0, 4)
+                if ogr:
+                    src_od = self._ogr_tespit(self.images[j])[0]
+                    if getattr(self, "kd_min_skor", 0.0) > 0 and len(src_od):
+                        src_od = src_od[src_od[:, 4] >= self.kd_min_skor]
                 oy = int(cy - self.ry - rng.uniform(0, self.rh))
                 ox = int(cx - self.rx - rng.uniform(0, self.rw))
             elif len(boxes) and rng.random() < self.pos_frac:
@@ -215,34 +367,60 @@ class TileDataset(torch.utils.data.Dataset):
             else:
                 oy = rng.randint(-self.ry, max(-self.ry, H - self.ry - self.rh))
                 ox = rng.randint(-self.rx, max(-self.rx, W - self.rx - self.rw))
-            t = crop(src_img, oy, ox, self.eh, self.ew, self.pad_mode)
+            t = self._kes(src_img, oy, ox)
             if getattr(self, "photo_aug", False):                      # H2: gama / kontrast / parlaklık
                 t = t.clamp(0, 1) ** math.exp(rng.uniform(math.log(0.5), math.log(2.0)))
                 m = t.mean()
                 t = ((t - m) * rng.uniform(0.6, 1.4) + m + rng.uniform(-0.2, 0.2)).clamp(0, 1)
             b = src_boxes.clone()
-            if len(b):
-                b[:, 0] -= oy
-                b[:, 1] -= ox
+            g = src_ign.clone() if tat else None
+            for x_ in ((b, g) if tat else (b,)):
+                if len(x_):
+                    x_[:, 0] -= oy
+                    x_[:, 1] -= ox
+            if getattr(self, "kopya_p", 0) > 0 and rng.random() < self.kopya_p:     # §105 H87
+                t, b = self._yapistir(t, b, i, img, boxes, rng)
+            q = None
+            if ogr:                                                   # öğretmen kutuları karo koordinatına
+                q = src_od.clone()
+                if len(q):
+                    q[:, 0] -= oy
+                    q[:, 1] -= ox
+            dondur = [b, g] if tat else [b]
+            if q is not None:
+                dondur.append(q)
             if rng.random() < 0.5:                                       # yatay çevirme
                 t = t.flip(-1)
-                if len(b):
-                    b[:, 1] = self.ew - b[:, 1] - b[:, 3]
+                for x_ in dondur:
+                    if len(x_):
+                        x_[:, 1] = self.ew - x_[:, 1] - x_[:, 3]
             if rng.random() < 0.5:                                       # dikey çevirme (yukarıdan bakış)
                 t = t.flip(-2)
-                if len(b):
-                    b[:, 0] = self.eh - b[:, 0] - b[:, 2]
+                for x_ in dondur:
+                    if len(x_):
+                        x_[:, 0] = self.eh - x_[:, 0] - x_[:, 2]
             tiles.append(t)
             tboxes.append(b)
+            tign.append(g)
+            tsoft.append(q)
         if self.targets is not None:
+            if ogr:                                                   # §105 H88: 4. öğe öğretmen yumuşak ısısı
+                yk = [(x_[:, :4], x_[:, 4]) for x_ in tsoft]
+                ys = self.targets.yumusak(yk) if hasattr(self.targets, "yumusak") else yumusak_isi(self.targets, yk)
+                return torch.stack(tiles), tboxes, self.targets(tboxes, tign), ys
+            if tat:
+                return torch.stack(tiles), tboxes, self.targets(tboxes, tign)
             return torch.stack(tiles), tboxes, self.targets(tboxes)
         return torch.stack(tiles), tboxes
 
 
 def collate(batch):
     tiles, boxes = torch.cat([b[0] for b in batch]), [x for b in batch for x in b[1]]
-    if len(batch[0]) == 3:                                     # hedefler işçide üretildiyse
-        return tiles, boxes, tuple(torch.cat([b[2][k] for b in batch]) for k in range(len(batch[0][2])))
+    if len(batch[0]) >= 3:                                     # hedefler işçide üretildiyse
+        tg = tuple(torch.cat([b[2][k] for b in batch]) for k in range(len(batch[0][2])))
+        if len(batch[0]) == 4:                                 # §105 H88: öğretmen yumuşak ısısı
+            return tiles, boxes, tg, torch.cat([b[3] for b in batch])
+        return tiles, boxes, tg
     return tiles, boxes
 
 
@@ -256,7 +434,12 @@ EVAL_OVERLAP = float(os.environ.get("FLYBRAIN_OVERLAP", "0.25"))   # §52: değe
 
 
 def tiler_for(model: FlyEyeDetector, pad_mode: str) -> Tiler:
-    return Tiler(model.eye, overlap=EVAL_OVERLAP, pad_mode="replicate" if pad_mode == "replicate" else "constant")
+    t = Tiler(model.eye, overlap=EVAL_OVERLAP, pad_mode="replicate" if pad_mode == "replicate" else "constant")
+    gor = getattr(getattr(model, "yapi", None), "gorunum", None)
+    if gor:                                                              # §111: aynı merkezli ölçek görünümleri kanal boyunca
+        from flybrain.olcek import OlcekTiler
+        return OlcekTiler(t, gor)
+    return t
 
 
 def drop_outside(dets: torch.Tensor, H: int, W: int) -> torch.Tensor:
@@ -287,6 +470,9 @@ def parse_scale_weights(spec: str) -> dict[float, float]:
 
 
 EVAL_SCALES = parse_scales(os.environ.get("FLYBRAIN_MS", ""))   # ör. "1:0:40,0.5:24" — varsayılan tek ölçek
+# §110 H101 A3: değerlendirme / zor negatif toplama yığını (karo). Karolar bağımsız → sonuç aynı, tepe bellek düşer. Eski değer 256;
+# 18.11 ölçümü: 64'te mAP birebir, süre aynı, tepe ayrılmış 4,9 → 1,4 GB → kullanıcı kararıyla varsayılan 64.
+EVAL_CHUNK = int(os.environ.get("FLYBRAIN_EVAL_CHUNK", "64"))
 EVAL_SCALE_W = parse_scale_weights(os.environ.get("FLYBRAIN_MS_W", ""))
 
 
@@ -317,12 +503,14 @@ class _EvalImages(torch.utils.data.Dataset):
 
 
 @torch.no_grad()
-def evaluate(model: FlyEyeDetector, images: list[Path], channels: int, device, chunk: int = 256,
+def evaluate(model: FlyEyeDetector, images: list[Path], channels: int, device, chunk: int | None = None,
              conf_thr: float = 0.3, pad_mode: str = "zero", outside: bool = True, workers: int = 3,
              scales=None, scale_weights=None) -> dict:
     """Tam görüntü karolama + mAP@0.5 (toplam ve kaynak set bazında) + conf_thr'de kesinlik/duyarlılık.
     outside=True: merkezi görüntü dışında kalan tespitler atılır.
-    Hız için birkaç görüntünün karoları tek yığında işlenir (karolar birbirinden bağımsız; sonuç aynı)."""
+    Hız için birkaç görüntünün karoları tek yığında işlenir (karolar birbirinden bağımsız; sonuç aynı).
+    chunk None → EVAL_CHUNK (§110 A3; FLYBRAIN_EVAL_CHUNK, varsayılan 64; eskisi 256)."""
+    chunk = EVAL_CHUNK if chunk is None else chunk
     model.eval()
     flags, n_gt = {}, {}
     TP = FP = FN = 0
@@ -391,12 +579,71 @@ def evaluate(model: FlyEyeDetector, images: list[Path], channels: int, device, c
     return res
 
 
+def ileri_geri(model, tiles, tg, soft, args, nb, pos_ema, K_: int):
+    """Bir yığının ileri geçişi + kaybı + geri yayılımı (gradyan .grad'a eklenir). Döner (L, pos_ema).
+    §110 H101 A2 (--mikro-yigin M, 0 < M < yığın): yığın M karoluk parçalarla geçer; kayıp normalleştiricileri (pozitif, kutu,
+    kalite, damıtma) yığının TAMAMINDAN → toplam gradyan tek parça ile birebir (yalnız toplama sırası farkı); tepe bellek ~M / yığın.
+    Karolar bağımsız (LayerNorm örnek başına, modülatör karo başına). H90 (maskeli kolon) ile birlikte kullanılamaz."""
+    M = getattr(args, "mikro_yigin", 0)
+    heat, reg, pos = (t.to(**nb) for t in tg[:3])
+    pnorm = None
+    if getattr(args, "pozitif_ema", 0) > 0:                    # §105 H89c: pozitif sayısının üstel ortalaması
+        ps_ = pos.sum().float().clamp(min=1)
+        pos_ema = ps_ if pos_ema is None else args.pozitif_ema * pos_ema + (1 - args.pozitif_ema) * ps_
+        pnorm = pos_ema.detach()
+    regm = tg[3].to(**nb) if len(tg) > 3 else None
+    qreg = tg[4].to(**nb) if len(tg) > 5 else None
+    qm = tg[5].to(**nb) if len(tg) > 5 else None
+    if M <= 0 or M >= len(tiles):                              # eski yol (birebir)
+        outp = model(tiles.to(**nb))
+        L = detection_loss(outp, heat, reg, pos, regm=regm, w_giou=args.giou, w_size=args.w_size, qreg=qreg, qm=qm,
+                           pos_norm=pnorm)
+        if soft is not None and args.kd_lambda > 0:            # §105 H88: öğretmen damıtması
+            sm = soft.to(**nb)
+            mk = (~pos) & (sm > 0.05)
+            if mk.any():
+                L["total"] = L["total"] + args.kd_lambda * torch.nn.functional.binary_cross_entropy_with_logits(
+                    outp["heat"][mk], sm[mk], reduction="sum") / pos.sum().clamp(min=1)
+        ek = model.ek_kayip() if hasattr(model, "ek_kayip") else None
+        if ek is not None:                                     # §103 H82: δ L2
+            L["total"] = L["total"] + ek
+        (L["total"] / K_ if K_ > 1 else L["total"]).backward()   # §105 H89a: K yığın biriktir, it = güncelleme
+        return L, pos_ema
+    if getattr(args, "maskeli_kolon", 0) > 0:
+        raise ValueError("--mikro-yigin H90 (--maskeli-kolon) ile kullanılamaz (yardımcı kayıp parça başına ortalama)")
+    pn = pnorm if pnorm is not None else pos.sum().clamp(min=1)
+    rn = (pos if regm is None else regm).sum().clamp(min=1)
+    qn = qm.sum().clamp(min=1) if qm is not None else None
+    kn = pos.sum().clamp(min=1)
+    sm_all = soft.to(**nb) if soft is not None and args.kd_lambda > 0 else None
+    top = {}
+    for i in range(0, len(tiles), M):
+        s = slice(i, i + M)
+        outp = model(tiles[s].to(**nb))
+        Lp = detection_loss(outp, heat[s], reg[s], pos[s], regm=regm[s] if regm is not None else None, w_giou=args.giou,
+                            w_size=args.w_size, qreg=qreg[s] if qreg is not None else None,
+                            qm=qm[s] if qm is not None else None, pos_norm=pn, reg_norm=rn, q_norm=qn)
+        if sm_all is not None:
+            mk = (~pos[s]) & (sm_all[s] > 0.05)
+            if mk.any():
+                Lp["total"] = Lp["total"] + args.kd_lambda * torch.nn.functional.binary_cross_entropy_with_logits(
+                    outp["heat"][mk], sm_all[s][mk], reduction="sum") / kn
+        ek = model.ek_kayip() if hasattr(model, "ek_kayip") else None
+        if ek is not None and i == 0:                          # parametre cezası yığın başına bir kez
+            Lp["total"] = Lp["total"] + ek
+        (Lp["total"] / K_ if K_ > 1 else Lp["total"]).backward()
+        for k_, v_ in Lp.items():
+            top[k_] = v_.detach() if k_ not in top else top[k_] + v_.detach()
+    return top, pos_ema
+
+
 @torch.no_grad()
-def mine_hard_negatives(model, train_imgs, channels, device, args, path: Path, chunk: int = 256,
+def mine_hard_negatives(model, train_imgs, channels, device, args, path: Path, chunk: int | None = None,
                         score_thr: float = 0.2, cap: int = 4000) -> int:
     """H5: rastgele train görüntülerinde tespit çalıştırır; hiçbir insana değmeyen (IoU < 0,1) yüksek skorlu
     tespitlerin merkezlerini havuza yazar: [(görüntü indeksi, cy, cx)]. Dosya atomik olarak değiştirilir;
     veri işçileri değişikliği görüp yeniden okur."""
+    chunk = EVAL_CHUNK if chunk is None else chunk                       # §110 A3
     rng = random.Random(len(train_imgs) + int(time.time()))
     idx = rng.sample(range(len(train_imgs)), min(args.mine_images, len(train_imgs)))
     model.eval()
@@ -470,8 +717,94 @@ def build(args, device) -> FlyEyeDetector:
                       modulators=getattr(args, "modulator", False), superposition=getattr(args, "superpozisyon", False),
                       microsaccade_views=getattr(args, "mikrosakkad_gorus", False),
                       lamina_weights=getattr(args, "lamina_agirlik", False),
-                      stp=getattr(args, "stp", False))
-    return FlyEyeDetector(cfg).to(device)
+                      stp=getattr(args, "stp", False), readout_sets=getattr(args, "okuma_kume", "kv"),
+                      readout_i_depth=getattr(args, "okuma_i_derinlik", 1),
+                      readout_i_power=getattr(args, "okuma_i_us", 1.0),
+                      readout_steps=getattr(args, "okuma_adimlari", ""),
+                      surrogate_gamma=getattr(args, "vekil_gradyan", 0.0), divisive=getattr(args, "bolucu", False),
+                      dir_synapse=getattr(args, "yon_sinaps", False), phase_input=getattr(args, "faz_giris", 0),
+                      glut_sign=getattr(args, "glut_isaret", False), masked_aux=getattr(args, "maskeli_kolon", 0.0))
+    m = FlyEyeDetector(cfg).to(device)
+    if getattr(args, "kopya_yapi", ""):                                         # §110 H101: çok kopyalı beyin (yapı JSON'u)
+        import pandas as pd
+        from flybrain.buyume import KopyaBeyin, Yapi
+        m = KopyaBeyin(m, Yapi.oku(args.kopya_yapi), pd.read_csv(Path(cfg.processed_dir) / "nodes.csv", low_memory=False))
+    return m
+
+
+TAVAN_DOSYA = Path(os.environ.get("FLYBRAIN_TAVAN", str(ROOT / "results" / "flybrain" / "h101" / "tavan.json")))
+
+
+def tavan_kontrol(K: int, dondurulmus, args, d: dict, eval_chunk: int, kopru: bool = False, olcek: bool = False) -> str | None:
+    """§110 H101 Aşama 2: K kopyalı eğitim ölçülmüş tavanın içinde mi? Sorun varsa açıklama, yoksa None (kullanıcının önceliği: büyüme
+    tavanı asla aşmaz, eğitim bellek hatasıyla bitmez). Kip: en çok bir kopya eğitiliyorsa "yalniz_yeni", yoksa "hepsi".
+    Tavan uzun_108 tarifiyle (yığın, adım sayısı, değerlendirme parçası) ölçüldü → daha ağır bir ayar da reddedilir."""
+    if K <= 1:
+        return None
+    egitilen = [k for k in range(1, K + 1) if k not in set(dondurulmus)]
+    kip = "yalniz_yeni" if len(egitilen) <= 1 else "hepsi"
+    if olcek:                                                       # §111: çok ölçekli yapı (görünümler girdide) ayrı ölçülür
+        kip = "olcek"
+        if kopru:                                                   # §112: çok ölçekli + köprülü (bölge budaması) ayrı ölçülür
+            kip = "olcek_kopru"
+        elif len(egitilen) > 1:                                     # §112: çok ölçekli, birden çok kopya eğitiliyor (M_t3 hep yalnız en yenisini)
+            kip = "olcek_hepsi"
+    elif kopru:                                                     # §110 Aşama 4 K5: budanmış (köprülü) yapı ortak çekirdekte koşar → ayrı ölçülür
+        kip = "kopru"
+    kmax = d.get("k_max", {}).get(kip, 0)
+    if K > kmax:
+        return f"K = {K} ({kip}) tavanın üstünde (k_max {kmax})" + ("; bu kip ölçülmemiş" if kip not in d.get("k_max", {}) else "")
+    gerek = d.get("gerekli", {}).get(kip, {}).get(str(K))
+    if gerek is None:
+        return f"K = {K} ({kip}) için tavan kaydı yok"
+    if gerek.startswith("mikro"):                                   # §112: yalnız mikro yığınla sığıyor (kontrol noktası gerekmez)
+        n_ = int(gerek[len("mikro"):])
+        mk_ = getattr(args, "mikro_yigin", 0) or 0
+        if not 0 < mk_ <= n_:
+            return f"K = {K} ({kip}) yalnız --mikro-yigin ≤ {n_} ile sığıyor (verilen {mk_})"
+    if kopru and gerek == "yedek":
+        return f"K = {K} köprülü yapı yalnız yedek seçenekle sığıyor; ortak çekirdekte kontrol noktası yok"
+    if gerek == "yedek":
+        y = d["yedek"]
+        mk, kn = getattr(args, "mikro_yigin", 0) or 0, getattr(args, "kontrol_noktasi", 0) or 0
+        if not (0 < mk <= y["mikro_yigin"]) or kn != y["kontrol_noktasi"]:
+            return (f"K = {K} ({kip}) yalnız bellek tasarrufuyla sığıyor: --mikro-yigin ≤ {y['mikro_yigin']} ve --kontrol-noktasi "
+                    f"{y['kontrol_noktasi']} gerekli (verilen {mk} / {kn})")
+    tr = d["tarif"]
+    if args.batch > tr["batch"] or args.steps > tr["steps"]:
+        return f"yığın {args.batch} / adım {args.steps} tavanın ölçüldüğü {tr['batch']} / {tr['steps']}'den büyük"
+    if eval_chunk > d["chunk"]:
+        return f"değerlendirme parçası {eval_chunk} tavanın ölçüldüğü {d['chunk']}'ten büyük (FLYBRAIN_EVAL_CHUNK)"
+    return None
+
+
+def tavan_denetle(model, args, log=print):
+    from flybrain.buyume import KopyaBeyin
+    if not isinstance(model, KopyaBeyin) or model.yapi.K <= 1:
+        return
+    if getattr(args, "tavan_yoksay", False):                       # yalnız tools/tavan_h101.py (tavanı ölçerken)
+        log(f"  tavan denetimi atlandı (--tavan-yoksay; K = {model.yapi.K})")
+        return
+    if not TAVAN_DOSYA.is_file():
+        raise SystemExit(f"§110 tavan: {TAVAN_DOSYA} yok → K > 1 eğitim başlatılmaz (önce tools/tavan_h101.py)")
+    d = json.loads(TAVAN_DOSYA.read_text(encoding="utf-8"))
+    sorun = tavan_kontrol(model.yapi.K, model.yapi.dondurulmus, args, d, EVAL_CHUNK, bool(model.yapi.sokulen), bool(model.yapi.gorunum))
+    if sorun:
+        raise SystemExit(f"§110 tavan: {sorun} → eğitim başlatılmadı ({TAVAN_DOSYA})")
+    log(f"  tavan denetimi: K = {model.yapi.K} uygun ({TAVAN_DOSYA.name}, {d.get('zaman', '')})")
+
+
+def yeni_opt(model, args):
+    """Adam; G2: α (ve §103 δ) ayrı öğrenme oranı grubu. §110: KopyaBeyin'de bütün kopyaların α'ları (tek modelde eskisiyle aynı gruplar)."""
+    params = [p for p in model.parameters() if p.requires_grad]
+    alpha_mult = getattr(args, "alpha_lr_mult", 1.0)
+    dirs = getattr(model.cfg, "dir_synapse", False)
+    ag = [p for n, p in model.named_parameters() if p.requires_grad and (n.split(".")[-1] == "alpha_raw"
+                                                                        or (dirs and n.split(".")[-1] == "dir_delta"))]
+    if alpha_mult != 1.0 and ag:
+        others = [p for p in params if all(p is not q for q in ag)]
+        return params, torch.optim.Adam([{"params": others, "mult": 1.0}, {"params": ag, "mult": alpha_mult}], args.lr)
+    return params, torch.optim.Adam(params, args.lr)
 
 
 def type_input_coverage(model, names) -> torch.Tensor:
@@ -594,13 +927,19 @@ def lr_at(it: int, args, prog: float | None = None) -> float:
     return args.lr * (0.05 + 0.95 * 0.5 * (1 + math.cos(math.pi * min(1.0, t))))
 
 
-def load_init(model, path: str) -> list[str]:
+def load_init(model, path: str, haric: tuple = (), kaynak: str = "model") -> list[str]:
     """--init-from: başka bir eğitimin ağırlıklarıyla başla (iyileştirici ve plan sıfırdan). Yeni eklenen parçalar
-    (ör. kalite dalı: başlığın son katmanı 5 → 6 çıktı) için örtüşen kısım kopyalanır, gerisi kendi başlangıcında kalır."""
-    ck = torch.load(path, map_location="cpu", weights_only=False)
-    src = ck["model"] if "model" in ck else ck["parametreler"]   # best.pt ya da sıkıştırılmış ağırlık (tools/agirlik.py)
+    (ör. kalite dalı: başlığın son katmanı 5 → 6 çıktı) için örtüşen kısım kopyalanır, gerisi kendi başlangıcında kalır.
+    kaynak "ema" (§110): last.pt'deki EMA ağırlıkları (o adımda değerlendirilen model); yoksa "model"."""
+    ck_ = torch.load(path, map_location="cpu", weights_only=False)
+    if kaynak != "model" and kaynak not in ck_:
+        raise SystemExit(f"--init-agirlik {kaynak}: {path} içinde '{kaynak}' yok")
+    src = ck_[kaynak] if kaynak in ck_ else ck_["parametreler"]     # best.pt ya da sıkıştırılmış ağırlık (tools/agirlik.py)
     own, notes = model.state_dict(), []
     for k, v in own.items():
+        if any(k.startswith(h) for h in haric):                      # §104 H80: ör. kodlayıcı ve başlık sıfırdan
+            notes.append(f"{k}: hariç tutuldu (kendi başlangıcı)")
+            continue
         if k not in src:
             notes.append(f"{k}: kaynakta yok (yeni)")
             continue
@@ -630,15 +969,16 @@ def load_init(model, path: str) -> list[str]:
 
 def save(path: Path, model, opt, it, best, args, train_sec: float = 0.0, **extra):
     """extra (§67): ema (EMA durum sözlüğü), lr_olcek, plato_kotu, ema_agirlik (bu dosyadaki model EMA mı)."""
-    torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "iter": it, "best": best,
+    torch.save({"model": model.state_dict(), "opt": opt.state_dict() if opt is not None else None, "iter": it, "best": best,
                 "train_sec": train_sec, "args": vars(args), "config": model.cfg.to_dict(), **extra}, path)
 
 
 def make_parser() -> argparse.ArgumentParser:
     """Eğitim seçenekleri (araçlar da kullanır: speed_profile.py)."""
     ap = argparse.ArgumentParser(description="Sinek beyni modelini gerçek veriyle eğit")
-    ap.add_argument("--modality", default="thermal", choices=["thermal", "rgb", "rgb640"],
-                    help="rgb640 (§79): RGB, uzun kenar 640'a küçültülmüş kopya (data/yolo/rgb640)")
+    ap.add_argument("--modality", default="thermal", choices=["thermal", "rgb", "rgb640", "rgb640v"],
+                    help="rgb640 (§79): RGB, uzun kenar 640'a küçültülmüş kopya (data/yolo/rgb640); "
+                         "rgb640v (§108): rgb640 + VisDrone-VID train kareleri (5'te 1, yalnız train)")
     ap.add_argument("--patch", type=int, default=4)
     ap.add_argument("--threshold", type=int, default=5, choices=[1, 2, 5])
     ap.add_argument("--steps", type=int, default=10)
@@ -669,7 +1009,95 @@ def make_parser() -> argparse.ArgumentParser:
     ap.add_argument("--alpha-lr-mult", type=float, default=1.0, help="G2: α (konnektom ağırlıkları) öğrenme oranı çarpanı")
     ap.add_argument("--agirlik-norm", default="in_syn", choices=["in_syn", "l2"],
                     help="G6: l2 = her nöronun Σw² = 1 (Xavier benzeri; sinyal derinlikte sönmez)")
-    ap.add_argument("--aktivasyon", default="relu", choices=["relu", "sat"], help="G6: sat = tanh(relu(v)), doymalı")
+    ap.add_argument("--aktivasyon", default="relu", choices=["relu", "sat", "sat_iki", "sat_tavan", "nr", "sat_bol"],
+                    help="G6: sat = tanh(relu(v)), doymalı. §98: sat_iki (işaretli, κ), sat_tavan (ρ·tanh(r/ρ)), "
+                         "nr (Naka–Rushton), sat_bol (bölmeli normalizasyon); parametreler tip başına")
+    ap.add_argument("--okuma-kume", default="kv",
+                    help="§98: başlığın okuduğu yerler: k kolonsal, v VPN, m merkez beyin; §101 H75: i iç tipler "
+                         "(ör. kv, kvm, kvi, m, v, k)")
+    ap.add_argument("--okuma-i-derinlik", type=int, default=1,
+                    help="§101 H75 sıkı varyant: 2 → girdi nöronlarından tek sinapsla beslenen iç nöronlar okunmaz")
+    ap.add_argument("--okuma-i-us", type=float, default=1.0, help="§101 H75: iç okuma alanı keskinleştirme üssü γ")
+    ap.add_argument("--okuma-adimlari", default="",
+                    help="§101 H76: ek okuma adımları, ör. 4,7 (kolonsal tipler, ayrı kol, sıfırdan)")
+    ap.add_argument("--olcek-duzey", default="",
+                    help="§102 H78: ayrık ölçek düzeyleri ve olasılıkları, ör. 1:0.6,0.5:0.3,0.25:0.1 (alan ortalamasıyla küçültme)")
+    ap.add_argument("--tatli", default="", help="§102 H78: tatlı aralık lo,hi (küçültülmüş pikselde √(h·w)), ör. 6,22")
+    ap.add_argument("--ust-kural", default="yoksay", choices=["yoksay", "negatif"],
+                    help="§102 H78: tatlı aralığın üstündeki insanlar: yok say ya da negatif")
+    ap.add_argument("--vekil-gradyan", type=float, default=0.0,
+                    help="§103 H84: relu geri geçişinde v ≤ 0 için γ/(1+|v|)² (ileri geçiş aynı; son %%20'de γ → 0)")
+    ap.add_argument("--bolucu", action="store_true", help="§103 H83: bölücü baskılama (ρ post tip başına, başta 0)")
+    ap.add_argument("--yon-sinaps", action="store_true",
+                    help="§103 H82: sinaps gücü × exp(δ[tip çifti, yön kutusu]) (9 kutu, δ başta 0, L2 1e-4)")
+    ap.add_argument("--kopya", type=float, default=0.0,
+                    help="§105 H87: karo başına kopyala-yapıştır olasılığı (1–3 insan kesiti, aynı görüntü / aynı set)")
+    ap.add_argument("--kopya-setler-arasi", action="store_true", help="§105 H87: kesitler bütün setlerden")
+    ap.add_argument("--ogretmen", default="",
+                    help="§105 H88: öğretmen tespit dosyası (tools/ogretmen_105.py tara); etiketsiz kareler eğitime katılır")
+    ap.add_argument("--kd-lambda", type=float, default=1.0, help="§105 H88: damıtma kaybı ağırlığı")
+    ap.add_argument("--kd-min-skor", type=float, default=0.0,
+                    help="§107: etiketli karelerde yumuşak hedefe giren öğretmen tespitinin en düşük skoru (0 = hepsi, §105 davranışı)")
+    ap.add_argument("--rastgele-adim", default="",
+                    help="§106 H85: eğitimde yığın başına okuma adımı T ~ U{lo..hi}, ör. 8,13 (değerlendirme T = --steps)")
+    ap.add_argument("--glut-isaret", action="store_true", help="§106 H86: GLUT tip çiftlerinin işareti öğrenilebilir")
+    ap.add_argument("--maskeli-kolon", type=float, default=0.0,
+                    help="§106 H90: maskeli kolon tahmini yardımcı kayıp ağırlığı (ör. 0.2); 0 = kapalı")
+    ap.add_argument("--olcum-cik", type=int, default=0,
+                    help="§110 ölçüm: 10 ısınma + N iterasyon sonra hız ve tepe bellek olcum.json'a, çık (0 = kapalı)")
+    ap.add_argument("--kopya-yapi", default="",
+                    help="§110 H101: çok kopyalı beyin yapısı (JSON; kontrol noktasına yazılır, araçlar modeli bundan kurar)")
+    ap.add_argument("--olcek-plani", default="", help="§111: tools/olcek_yerlesim.py çıktısı (.json): u, büyüme sırası (kopya başına bakış "
+                    "ölçeği); verilirse model baştan çok ölçekli girdi alır, büyümede sıradaki ölçekte kopya eklenir")
+    ap.add_argument("--olcek-kapsam-kat", type=float, default=1.5, help="§111: boy > kat · u · (var olan en büyük k) olan insanlar eğitimde yok sayılır")
+    ap.add_argument("--sifirdan-kopya", action="store_true", help="§111 (kullanıcı): büyümede yeni kopya sıfırdan (kopya 1'in ağırlıkları değil)")
+    ap.add_argument("--buyume-dongu", action="store_true", help="§110 H101 Aşama 4: platoda kopya ekle (tavan içinde), her --budama-her "
+                    "büyümede / tavanda budama turu; lr düşürmek yalnız ikisi de olmazsa")
+    ap.add_argument("--dongu-ilk", type=int, default=32000, help="ilk büyüme / budama en erken bu adımda")
+    ap.add_argument("--dongu-aralik", type=int, default=32000, help="iki olay arasında en az adım (yeni kola zaman; kullanıcı)")
+    ap.add_argument("--dongu-pencere", type=int, default=3, help="plato: son bu kadar değerlendirmenin kayan ortalaması")
+    ap.add_argument("--dongu-kural", default="ortalama", choices=["ortalama", "sabir"],
+                    help="§111 kurtarma (#23): plato kuralı. ortalama (eski): kayan ortalama yeni rekor değilse — tek düşüş tetikler; "
+                         "sabir: son --dongu-sabir değerlendirmede (son olaydan beri) yeni en iyi yoksa")
+    ap.add_argument("--dongu-sabir", type=int, default=3, help="sabir kuralında beklenen değerlendirme sayısı")
+    ap.add_argument("--dondur-en-iyi", action="store_true",
+                    help="§111 kurtarma (#23, kullanıcı): her yapının en iyi EMA'sı saklanır (yapi_en_iyi.pt); büyümede o dondurulur "
+                         "(yoksa o anki EMA). Her büyümede donan model buyume_K<K>.pt olarak da saklanır")
+    ap.add_argument("--olcek-kapi", default="sigmoid", choices=["sigmoid", "kirp"],
+                    help="§111 kurtarma (#22): YENİ çok ölçekli modelde ölçek grubu kapısı a = σ(z), z₀ = logit(a₀) (sigmoid) ya da eski "
+                         "[0, 1] kırpma, 0'dan (kirp). Devamda yapı kontrol noktasından gelir")
+    ap.add_argument("--olcek-kapi-a0", type=float, default=0.1, help="sigmoid kapının başlangıç değeri a₀")
+    ap.add_argument("--budama-her", type=int, default=2, help="bu kadar büyümeden sonra platoda budama turu")
+    ap.add_argument("--budama-bekle", type=int, default=32000, help="büyümeden sonra budamadan önce en az adım (kullanıcı)")
+    ap.add_argument("--budama-esik", type=float, default=0.003, help="parça ortalamayla değişince val800 düşüşü bunun altındaysa sökülebilir")
+    ap.add_argument("--budama-ince", type=int, default=8000, help="budamadan sonra ince ayar adımı (sonra tut / geri al)")
+    ap.add_argument("--budama-kisa", type=int, default=200, help="önem ön elemesi: val800'ün ilk bu kadar görüntüsü")
+    ap.add_argument("--dongu-test", default="", choices=["", "plato", "plato_geri"],
+                    help="YALNIZ TEST (tests/test_110_dongu.py): plato hep var sayılır; plato_geri: budama ince ayar sonunda geri alınır")
+    ap.add_argument("--budama-aday", type=int, default=4, help="ön elemeden en önemsiz bu kadar parça tam val800'de ölçülür")
+    ap.add_argument("--olcum-deg", type=int, default=0, help="§110 tavan: --olcum-cik sonunda aynı süreçte bu kadar val800 görüntüsüyle "
+                                                              "değerlendirme (bellek tepesi eğitim + değerlendirme)")
+    ap.add_argument("--init-agirlik", default="model", choices=["model", "ema"],
+                    help="§110: --init-from dosyasından hangi ağırlıklar (ema: last.pt'deki EMA = o adımda değerlendirilen model)")
+    ap.add_argument("--kopya-sigma", type=float, default=0.3,
+                    help="§110 H101: kopya anahtarlarının log-normal σ'sı (0 = anahtarsız kopya kontrolü)")
+    ap.add_argument("--tavan-yoksay", action="store_true", help="§110: tavan denetimini atla (YALNIZ tools/tavan_h101.py ölçerken)")
+    ap.add_argument("--buyut", type=int, default=0, help="§110 H101: başlangıç ağırlıklarından sonra bu kadar kopya ekle (kapı 0)")
+    ap.add_argument("--dondur-eski", action="store_true", help="§110 H101 B2: büyümede en son eklenen dışındaki bütün kopyalar donar")
+    ap.add_argument("--kontrol-noktasi", type=int, default=0,
+                    help="§110 H101 A1: çekirdek döngüsünde k adımda bir kayıt, arası geri geçişte yeniden hesap (0 = kapalı)")
+    ap.add_argument("--bf16-durum", action="store_true",
+                    help="§110 H101 B1: geri yayılım için saklanan nöron durumları bf16 (ileri geçiş fp32)")
+    ap.add_argument("--mikro-yigin", type=int, default=0,
+                    help="§110 H101 A2: yığın bu kadar karoluk parçalarla geçer, gradyan birebir aynı (0 = kapalı)")
+    ap.add_argument("--grad-birik", type=int, default=1,
+                    help="§105 H89a: K yığın gradyan biriktirme (etkin yığın ×K); --iters güncelleme sayısıdır")
+    ap.add_argument("--kirpma", type=float, default=5.0, help="§105 H89b: gradyan normu kırpma eşiği (eski 5)")
+    ap.add_argument("--kirpma-grup", action="store_true", help="§105 H89b: α / çekirdek / kodlayıcı / başlık ayrı kırpılır")
+    ap.add_argument("--pozitif-ema", type=float, default=0.0,
+                    help="§105 H89c: odak kaybı pozitif sayısının üstel ortalamasına bölünür (ör. 0.99); 0 = yığının sayısı")
+    ap.add_argument("--yalniz-yeni-kol", type=int, default=0,
+                    help="§101: --init-from ile, ilk N iterasyonda yalnız başlangıçta olmayan (yeni) parametreler güncellenir")
     ap.add_argument("--lamina-girisi", action="store_true",
                     help="G8: kodlayıcı L1–L3'e de girdi verir (FlyWire'da eksik R→L sinapslarının vekili)")
     ap.add_argument("--init-bias", type=float, default=0.1,
@@ -685,9 +1113,9 @@ def make_parser() -> argparse.ArgumentParser:
     ap.add_argument("--hard-neg", type=float, default=0.0, help="H5: zor negatif karo oranı (0 = kapalı)")
     ap.add_argument("--mine-every", type=int, default=1000, help="H5: kaç iterasyonda bir zor negatif toplanır")
     ap.add_argument("--mine-images", type=int, default=300, help="H5: her toplamada taranan train görüntüsü")
-    ap.add_argument("--head-context", default="none", choices=["none", "hex7", "hex19", "hex7d"],
+    ap.add_argument("--head-context", default="none", choices=["none", "hex7", "hex19", "hex7d", "hex19d"],
                     help="hex7: başlık kolonun 6 altıgen komşusunu da görür")
-    ap.add_argument("--reg-mode", default="center", choices=["center", "box"],
+    ap.add_argument("--reg-mode", default="center", choices=["center", "box", "yakin"],
                     help="box: boyut/ofset kutunun içindeki bütün kolonlarda eğitilir (tepe komşu kolondan çıksa da doğru)")
     ap.add_argument("--final-splits", default="val,test",
                     help="eğitim sonunda tam değerlendirilecek kümeler; pilotlarda 'val' (test son modele saklanır)")
@@ -707,6 +1135,10 @@ def make_parser() -> argparse.ArgumentParser:
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--name", default=None)
     ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--init-haric", default="",
+                    help="§104 H80: --init-from'da alınmayacak parametre adı önekleri, ör. encoder,to_photo,head,adapt_c")
+    ap.add_argument("--faz-giris", type=int, default=0,
+                    help="§104 H79: faz kodlu giriş, S faz (ör. 3: adım pencereleri {1–3}, {4–6}, {7–10}); taban + Δ_k, Δ sıfırdan")
     ap.add_argument("--init-from", default=None,
                     help="bu kontrol noktasının ağırlıklarıyla başla (ince ayar pilotu / eğitimi sürdürme); plan sıfırdan")
     ap.add_argument("--iki-lob", action="store_true",
@@ -789,16 +1221,16 @@ def main(argv=None) -> int:
     out = OUT / name
     out.mkdir(parents=True, exist_ok=True)
 
+    if args.resume and (out / "last.pt").is_file():                     # §110 H101: değişken mimari kontrol noktasından
+        _a = torch.load(out / "last.pt", map_location="cpu", weights_only=False)["args"]
+        if _a.get("kopya_yapi"):
+            args.kopya_yapi, args.buyut = _a["kopya_yapi"], 0
+        del _a
     model = build(args, device)
+    model.kn_adim = getattr(args, "kontrol_noktasi", 0)                # §110 A1 (işlevi değiştirmez; yapılandırmaya girmez)
+    model.bf16_durum = getattr(args, "bf16_durum", False)              # §110 B1
     ch = model.cfg.in_channels
-    params = [p for p in model.parameters() if p.requires_grad]
-    alpha_mult = getattr(args, "alpha_lr_mult", 1.0)
-    if alpha_mult != 1.0 and model.alpha_raw.requires_grad:              # G2: α ayrı öğrenme oranıyla
-        others = [p for p in params if p is not model.alpha_raw]
-        opt = torch.optim.Adam([{"params": others, "mult": 1.0}, {"params": [model.alpha_raw], "mult": alpha_mult}],
-                               args.lr)
-    else:
-        opt = torch.optim.Adam(params, args.lr)
+    params, opt = yeni_opt(model, args)
     start, best, train_sec0 = 0, -1.0, 0.0
     if args.init_from and not (args.resume and (out / "last.pt").is_file()):
         ck0 = torch.load(args.init_from, map_location="cpu", weights_only=False)
@@ -814,7 +1246,9 @@ def main(argv=None) -> int:
             del src
             args.init_opt = False                                             # iyileştirici durumu taşınamaz
         else:
-            for note in load_init(model, args.init_from):
+            for note in load_init(model, args.init_from,
+                                  tuple(x for x in getattr(args, "init_haric", "").split(",") if x),
+                                  getattr(args, "init_agirlik", "model")):
                 log(f"  başlangıç ağırlıkları: {note}")
         if args.init_opt:
             try:
@@ -823,13 +1257,73 @@ def main(argv=None) -> int:
             except (ValueError, KeyError) as e:
                 log(f"  iyileştirici durumu alınamadı ({e}); sıfırdan")
         log(f"başlangıç: {args.init_from}")
+    eski_adlar = set()                                                    # §101 --yalniz-yeni-kol
+    if args.init_from and getattr(args, "yalniz_yeni_kol", 0) > 0:
+        _ck = torch.load(args.init_from, map_location="cpu", weights_only=False)
+        _src = _ck["model"] if "model" in _ck else _ck["parametreler"]
+        eski_adlar = {n for n, p_ in model.named_parameters() if n in _src and _src[n].shape == p_.shape}
+        log(f"  ilk {args.yalniz_yeni_kol} it yalnız yeni parametreler: "
+            f"{sorted(n for n, _ in model.named_parameters() if n not in eski_adlar)}")
+        del _ck, _src
+    if getattr(args, "buyut", 0) > 0 and not (args.resume and (out / "last.pt").is_file()):   # §110 H101 tek büyüme
+        import pandas as pd
+        from flybrain.buyume import KopyaBeyin, Yapi
+        if not isinstance(model, KopyaBeyin):
+            model = KopyaBeyin(model, Yapi(K=1, sigma=getattr(args, "kopya_sigma", 0.3)),
+                               pd.read_csv(Path(model.cfg.processed_dir) / "nodes.csv", low_memory=False))
+        K0 = model.yapi.K
+        for _ in range(args.buyut):
+            model.kopya_ekle()
+        if getattr(args, "dondur_eski", False):                          # B2: eski kopyalar donar, yalnız EN SON eklenen öğrenir
+            # (18.11 düzeltmesi: eskiden yalnız büyümeden önceki kopyalar donuyordu → --buyut 2'de iki yeni kopya birden eğitiliyordu;
+            #  tavanın "yalnız yeni" kipi K ≥ 3'te bu yüzden daha ağır yapıyı ölçtü. --buyut 1'de sonuç aynı.)
+            model.yapi.dondurulmus = sorted(set(model.yapi.dondurulmus) | set(range(1, model.yapi.K)))
+            model.kurulum()
+        args.kopya_yapi = model.yapi.json()
+        model.kn_adim = getattr(args, "kontrol_noktasi", 0)
+        model.bf16_durum = getattr(args, "bf16_durum", False)
+        params, opt = yeni_opt(model, args)
+        log(f"  büyüme: {K0} → {model.yapi.K} kopya, donuk {model.yapi.dondurulmus}; eğitilen parametre "
+            f"{sum(p.numel() for p in params):,}; yapı {args.kopya_yapi}")
+    plan = None
+    if getattr(args, "olcek_plani", ""):                                 # §111 çok ölçek
+        plan = json.loads(Path(args.olcek_plani).read_text(encoding="utf-8"))
+        gor = sorted({int(k) for k in plan["buyume_sirasi"]} - {1})
+        from flybrain.buyume import KopyaBeyin, Yapi
+        if not isinstance(model, KopyaBeyin):                          # baştan (devamda yapı kontrol noktasından kurulmuştur)
+            import pandas as pd
+            model = KopyaBeyin(model, Yapi(K=1, sigma=getattr(args, "kopya_sigma", 0.3), gorunum=gor,
+                                           kapi_tur=getattr(args, "olcek_kapi", "kirp"), kapi_a0=getattr(args, "olcek_kapi_a0", 0.1)),
+                               pd.read_csv(Path(model.cfg.processed_dir) / "nodes.csv", low_memory=False))
+            args.kopya_yapi = model.yapi.json()
+            model.kn_adim = getattr(args, "kontrol_noktasi", 0)
+            model.bf16_durum = getattr(args, "bf16_durum", False)
+            params, opt = yeni_opt(model, args)
+        if [int(k) for k in model.yapi.gorunum] != gor:
+            raise SystemExit(f"§111: modelin görünümleri {model.yapi.gorunum} ≠ plan {gor}")
+        log(f"  §111 çok ölçek: plan {args.olcek_plani} (u {plan['u']} px, büyüme sırası {plan['buyume_sirasi']}), görünümler {gor}, "
+            f"yapı {model.yapi.json()}")
+    kapsam_f = out / "olcek_kapsam.json"
+
+    def kapsam_yaz():
+        if plan is not None:
+            kmax = max(model.yapi.olcek_of(c) for c in range(1, model.yapi.K + 1))
+            kapsam_f.write_text(json.dumps({"kmax": kmax}), encoding="utf-8")
+    kapsam_yaz()
+    tavan_denetle(model, args, log)                                      # §110 Aşama 2: K > 1 ise tavan dosyasına uymalı
     if args.resume and (out / "last.pt").is_file():
         ck = torch.load(out / "last.pt", map_location="cpu", weights_only=False)
         model.load_state_dict(ck["model"])
-        opt.load_state_dict(ck["opt"])
+        if ck.get("opt") is not None:
+            opt.load_state_dict(ck["opt"])
+        else:                                                           # §111 kurtarma aracı iyileştirici durumunu siler (yapı değişti)
+            log("devam: kontrol noktasında iyileştirici durumu yok → sıfırdan")
         start, best, train_sec0 = ck["iter"], ck["best"], ck.get("train_sec", 0.0)
         log(f"devam: iterasyon {start}, eğitim süresi {train_sec0 / 3600:.2f} sa, en iyi val mAP50 {best:.4f}")
     ema, lr_scale, bad, stop_flag = None, 1.0, 0, [False]
+    # §110 H101 Aşama 4: büyüme döngüsü durumu (kontrol noktasına yazılır; kesintide kaldığı yerden)
+    dd = {"hist": [], "son_olay": 0, "son_buyume": None, "buyume_sayisi": 0, "isinma_bas": 0, "budama": None,
+          "yapi_en_iyi": None, "hemen_buyu": False}                      # §111 kurtarma: yapının en iyisi; kurtarma aracı → ilk adımda büyü
     if args.ema > 0:                                                     # §67: EMA modeli (başlangıçta modelin kopyası)
         import copy
         ema = copy.deepcopy(model).eval()
@@ -840,9 +1334,221 @@ def main(argv=None) -> int:
         if ema is not None and "ema" in ckr:
             ema.load_state_dict(ckr["ema"])
         lr_scale, bad = ckr.get("lr_olcek", 1.0), ckr.get("plato_kotu", 0)
+        if ckr.get("dongu"):
+            dd.update(ckr["dongu"])
         del ckr
     ema_pairs = list(zip(ema.parameters(), model.parameters())) if ema is not None else []
-    st = lambda: dict(ema=ema.state_dict() if ema is not None else None, lr_olcek=lr_scale, plato_kotu=bad)
+    st = lambda: dict(ema=ema.state_dict() if ema is not None else None, lr_olcek=lr_scale, plato_kotu=bad, dongu=dd)
+
+    # ------------------------------------------------------------------ §110 H101 Aşama 4: büyüme döngüsü (plan 110_A4_plani.md)
+    def olay(ad_, skor_=None, **ayr):
+        from flybrain.buyume import KopyaBeyin
+        kb_ = isinstance(model, KopyaBeyin)
+        yeni_ = not (out / "olaylar.csv").is_file()
+        with (out / "olaylar.csv").open("a", encoding="utf-8", newline="") as f_:
+            w_ = csv.writer(f_)
+            if yeni_:
+                w_.writerow(["zaman", "iter", "olay", "K", "val800", "yapi", "ayrinti"])
+            w_.writerow([time.strftime("%d.%m %H:%M"), it, ad_, model.yapi.K if kb_ else 1, "" if skor_ is None else f"{skor_:.4f}",
+                         model.yapi.json() if kb_ else "", json.dumps(ayr, ensure_ascii=False)])
+        log(f"  DÖNGÜ {ad_} (it {it}, K {model.yapi.K if kb_ else 1}" + ("" if skor_ is None else f", val800 {skor_:.4f}") + ") "
+            + json.dumps(ayr, ensure_ascii=False)[:400])
+
+    def _yeniden_kur():
+        """Yapı değişince: çalışma seçenekleri, iyileştirici (yeni parametreler), EMA (değerlendirilen model = şimdiki), ısınma."""
+        nonlocal params, opt, ema, ema_pairs
+        model.kn_adim = getattr(args, "kontrol_noktasi", 0)
+        model.bf16_durum = getattr(args, "bf16_durum", False)
+        args.kopya_yapi = model.yapi.json()
+        params, opt = yeni_opt(model, args)
+        if args.ema > 0:
+            import copy as _cp
+            ema = _cp.deepcopy(model).eval()
+            for q_ in ema.parameters():
+                q_.requires_grad_(False)
+            ema_pairs = list(zip(ema.parameters(), model.parameters()))
+        dd["isinma_bas"] = it
+        dd["yapi_en_iyi"] = None                                         # §111 kurtarma: yeni yapının en iyisi baştan
+
+    def _ema_modele():
+        """Dondurulacak / budanacak ağırlıklar değerlendirilen (EMA) ağırlıklar olsun (Aşama 3 dallanmasıyla aynı)."""
+        if ema is not None:
+            model.load_state_dict(ema.state_dict())
+
+    def _tavan(K_, don_, kopru_, olcek_=False):
+        if not TAVAN_DOSYA.is_file():
+            return f"{TAVAN_DOSYA} yok"
+        return tavan_kontrol(K_, don_, args, json.loads(TAVAN_DOSYA.read_text(encoding="utf-8")), EVAL_CHUNK, kopru_, olcek_)
+
+    def buyu(skor_) -> bool:
+        nonlocal model
+        import pandas as pd
+        from flybrain.buyume import KopyaBeyin, Yapi
+        kb_ = isinstance(model, KopyaBeyin)
+        K_ = model.yapi.K if kb_ else 1
+        sorun_ = _tavan(K_ + 1, list(range(1, K_ + 1)), bool(model.yapi.sokulen) if kb_ else False, plan is not None)
+        if not sorun_ and plan is not None and K_ >= len(plan["buyume_sirasi"]):
+            sorun_ = f"§111 yerleşim planı {len(plan['buyume_sirasi'])} kopyada bitti"
+        if sorun_:
+            olay("buyume_yok", skor_, neden=sorun_)
+            return False
+        donan_ = {"kaynak": "o anki EMA"}
+        yd_ = out / "yapi_en_iyi.pt"
+        if getattr(args, "dondur_en_iyi", False) and dd.get("yapi_en_iyi") and yd_.is_file():   # §111 kurtarma (#23, kullanıcı)
+            ck_y = torch.load(yd_, map_location="cpu", weights_only=False)
+            if ck_y.get("yapi", "") == (model.yapi.json() if kb_ else ""):
+                model.load_state_dict(ck_y["model"])
+                if ema is not None:
+                    ema.load_state_dict(ck_y["model"])
+                donan_ = {"kaynak": "yapının en iyisi", "it": ck_y["iter"], "val800": round(ck_y["skor"], 4)}
+            else:
+                _ema_modele()
+                donan_["not"] = "yapi_en_iyi.pt başka yapıya ait"
+            del ck_y
+        else:
+            _ema_modele()
+        if getattr(args, "dondur_en_iyi", False):                       # her büyümede donan model (aşama aşama tam val için)
+            import copy as _cp3
+            a_s = _cp3.copy(args)
+            a_s.kopya_yapi = model.yapi.json() if kb_ else ""
+            save(out / f"buyume_K{K_}.pt", model, None, it, best, a_s, train_sec(), ema_agirlik=True, donan=donan_)
+        if not kb_:
+            model = KopyaBeyin(model, Yapi(K=1, sigma=getattr(args, "kopya_sigma", 0.3)),
+                               pd.read_csv(Path(model.cfg.processed_dir) / "nodes.csv", low_memory=False))
+        k_yeni = int(plan["buyume_sirasi"][K_]) if plan is not None else 1    # §111: yerleşim sırasındaki bakış ölçeği
+        yeni_m = None
+        if getattr(args, "sifirdan_kopya", False):                     # §111 (kullanıcı): yeni kopya sıfırdan
+            import copy as _cp2
+            a_ = _cp2.copy(args)
+            a_.kopya_yapi = ""
+            yeni_m = build(a_, device)
+        model.kopya_ekle(olcek=k_yeni, yeni=yeni_m)                       # kapı 0 → çıktı değişmez
+        model.yapi.dondurulmus = list(range(1, model.yapi.K))            # yalnız en yeni kopya eğitilir (kullanıcı)
+        model.kurulum()
+        _yeniden_kur()
+        dd.update(son_olay=it, son_buyume=it, hist=[], buyume_sayisi=dd["buyume_sayisi"] + 1)
+        kapsam_yaz()
+        dd["hemen_buyu"] = False
+        olay("buyume", skor_, egitilen=sum(p_.numel() for p_ in params), donuk=model.yapi.dondurulmus,
+             olcek=model.yapi.olcek_of(model.yapi.K), sifirdan=yeni_m is not None, donan=donan_,
+             kapilar=[(c_, t_, round(v_, 4)) for c_, t_, v_ in model.kapi_degerleri()])
+        save(out / "last.pt", model, opt, it, best, args, train_sec(), **st())
+        return True
+
+    def buda(skor_) -> bool:
+        """Budama turu (109 §5.6, kullanıcı 18.11): sökülebilir her parça ortalamayla değiştirilip önce kısa kümede (val800'ün ilk n'i), en
+        önemsiz --budama-aday tanesi tam val800'de ölçülür; düşüşü eşiğin altındaki en önemsiz parça sökülür + köprülenir; ince ayar sonunda
+        düşüş eşiği aşarsa geri alınır (budama_sonu)."""
+        from flybrain.buyume import BOLGE_ADLARI, KopyaBeyin
+        if not isinstance(model, KopyaBeyin) or model.yapi.K < 2:
+            return False
+        adaylar_ = model.sokulebilir()
+        if not adaylar_:
+            olay("budama_yok", skor_, neden="sökülebilir parça yok")
+            return False
+        t_b = time.time()
+        m_ev = ema if ema is not None else model
+        if ema is not None:
+            with torch.no_grad():
+                for be, bm in zip(ema.buffers(), model.buffers()):
+                    be.copy_(bm)
+        m_ev.eval()
+        kisa_ = val_sub[:args.budama_kisa]
+        m_ev.ortalama_kaydi_ac()
+        r0k = evaluate(m_ev, kisa_, ch, device, pad_mode=args.pad)["mAP50"]
+        ort_ = m_ev.ortalama_kaydi_kapat()
+        ad_ = lambda q: f"{BOLGE_ADLARI[q[0]]}{q[1]}"
+        kisa = {}
+        for p_ in adaylar_:
+            m_ev.ablasyon_kur(*p_, ort_)
+            kisa[p_] = r0k - evaluate(m_ev, kisa_, ch, device, pad_mode=args.pad)["mAP50"]
+        m_ev.ablasyon_kaldir()
+        tam = {}
+        for p_ in sorted(adaylar_, key=lambda q: kisa[q])[:args.budama_aday]:
+            m_ev.ablasyon_kur(*p_, ort_)
+            tam[p_] = skor_ - evaluate(m_ev, val_sub, ch, device, pad_mode=args.pad)["mAP50"]
+        m_ev.ablasyon_kaldir()
+        if ema is not None:
+            ema.eval()
+        en_ = min(tam, key=tam.get)
+        ayr = dict(kisa={ad_(q): round(v, 4) for q, v in sorted(kisa.items(), key=lambda kv: kv[1])},
+                   tam={ad_(q): round(v, 4) for q, v in tam.items()}, olcum_dk=round((time.time() - t_b) / 60, 1))
+        if tam[en_] >= args.budama_esik:
+            olay("budama_yok", skor_, neden=f"en önemsiz {ad_(en_)} düşüşü {tam[en_]:.4f} ≥ eşik {args.budama_esik}", **ayr)
+            return False
+        sorun_ = _tavan(model.yapi.K, model.yapi.dondurulmus, True)
+        if sorun_:
+            olay("budama_yok", skor_, neden=f"köprülü yapı tavana uymuyor: {sorun_}", **ayr)
+            return False
+        _ema_modele()
+        dosya_ = out / "budama_oncesi.pt"
+        torch.save({"model": model.state_dict(), "yapi": model.yapi.json(), "iter": it}, dosya_)
+        model.parca_sok(*en_)
+        _yeniden_kur()
+        dd.update(son_olay=it, hist=[], buyume_sayisi=0,
+                  budama={"bas": it, "skor0": skor_, "parca": list(en_), "dosya": str(dosya_)})
+        olay("budama", skor_, parca=ad_(en_), dusus=round(tam[en_], 4), kopru=len(model.kopruler), **ayr)
+        save(out / "last.pt", model, opt, it, best, args, train_sec(), **st())
+        return True
+
+    def budama_sonu(skor_):
+        from flybrain.buyume import BOLGE_ADLARI, Yapi
+        b_ = dd["budama"]
+        kayip_ = b_["skor0"] - skor_
+        pad_ = f"{BOLGE_ADLARI[b_['parca'][0]]}{b_['parca'][1]}"
+        if kayip_ > args.budama_esik or getattr(args, "dongu_test", "") == "plato_geri":
+            ck_ = torch.load(b_["dosya"], map_location="cpu", weights_only=False)
+            model.yapi = Yapi.oku(ck_["yapi"])
+            model.kurulum()
+            model.load_state_dict(ck_["model"])
+            _yeniden_kur()
+            olay("budama_geri_alindi", skor_, parca=pad_, kayip=round(kayip_, 4))
+        else:
+            olay("budama_kaldi", skor_, parca=pad_, kayip=round(kayip_, 4))
+        dd.update(budama=None, son_olay=it, hist=[])
+        save(out / "last.pt", model, opt, it, best, args, train_sec(), **st())
+
+    def dongu_adimi(skor_):
+        """Her ara değerlendirmeden sonra: bekleyen budama ince ayarı bittiyse karar; değilse plato (son --dongu-pencere değerlendirmenin
+        kayan ortalaması öncekilerin en iyisini geçmiyor; olaylar arası ≥ --dongu-aralik, ilk olay ≥ --dongu-ilk) → büyüme / budama / lr yarı."""
+        nonlocal lr_scale
+        from flybrain.buyume import KopyaBeyin
+        dd["hist"].append(skor_)
+        if dd["budama"] is not None:
+            if it - dd["budama"]["bas"] >= args.budama_ince:
+                budama_sonu(skor_)
+            return
+        h_, w_ = dd["hist"], args.dongu_pencere
+        if it < args.dongu_ilk or it - dd["son_olay"] < args.dongu_aralik:
+            return
+        if getattr(args, "dongu_kural", "ortalama") == "sabir":            # §111 kurtarma (#23): tek düşüş tetiklemez
+            P_ = args.dongu_sabir
+            if len(h_) < P_ + 1:
+                return
+            if max(h_[-P_:]) > max(h_[:-P_]) and not getattr(args, "dongu_test", ""):
+                return
+            ayr_ = dict(kural=f"sabir {P_}", en_iyi=round(max(h_), 4), en_iyi_once=len(h_) - 1 - h_.index(max(h_)),
+                        son=[round(x, 4) for x in h_[-P_:]])
+        else:
+            if len(h_) < w_ + 1:
+                return
+            ma_ = [sum(h_[i - w_ + 1:i + 1]) / w_ for i in range(w_ - 1, len(h_))]
+            if ma_[-1] > max(ma_[:-1]) and not getattr(args, "dongu_test", ""):
+                return
+            ayr_ = dict(kayan_ort=[round(x, 4) for x in ma_[-3:]])
+        K_ = model.yapi.K if isinstance(model, KopyaBeyin) else 1
+        zaman_ = dd["buyume_sayisi"] >= args.budama_her and plan is None
+        olay("plato", skor_, budama_zamani=zaman_, **ayr_)
+        if not zaman_ and buyu(skor_):
+            return
+        if plan is None and K_ >= 2 and (dd["son_buyume"] is None or it - dd["son_buyume"] >= args.budama_bekle) and buda(skor_):
+            return                                                      # §111 (kullanıcı): çok ölçekte eğitim sırasında budama yok
+        if zaman_ and buyu(skor_):
+            return
+        taban_ = getattr(args, "plato_taban", 0.0)
+        lr_scale = max(lr_scale * 0.5, taban_) if taban_ > 0 else lr_scale * 0.5
+        dd.update(son_olay=it, hist=[])
+        olay("lr_yarim", skor_, lr_olcek=lr_scale)
     if args.lr_dongu_saat > 0:                                           # süresiz eğitim: döngü uzunluğu = hours
         args.hours = args.lr_dongu_saat
     if args.hours > 0:
@@ -853,6 +1559,11 @@ def main(argv=None) -> int:
     log(f"{name}: {model.n_parameters()}  cihaz {device}  göz {model.eye.height}x{model.eye.width} px")
 
     train_imgs = list_images(args.modality, "train")
+    etiketsiz = set()
+    if getattr(args, "ogretmen", ""):                                # §105 H88: öğretmen dosyasındaki etiketsiz kareler de
+        etiketsiz = {ROOT / x for x in torch.load(args.ogretmen, weights_only=False)["etiketsiz"]}
+        train_imgs = train_imgs + sorted(etiketsiz)
+        log(f"öğretmen {args.ogretmen}: + {len(etiketsiz)} etiketsiz kare, damıtma λ {args.kd_lambda}")
     val_imgs = list_images(args.modality, "val")
     val_sub = random.Random(0).sample(val_imgs, min(args.eval_images, len(val_imgs)))
     tiler = Tiler(model.eye)
@@ -865,7 +1576,16 @@ def main(argv=None) -> int:
                          tb, model.eye.width, None if model.eye_visible is None
                          else model.eye_visible[:model.n_eye_columns].cpu())),
                      scale_aug=scale_aug, size_balance=args.size_balance,
-                     photo_aug=args.photo_aug, hard_pool=hard_pool, hard_frac=args.hard_neg)
+                     photo_aug=args.photo_aug, hard_pool=hard_pool, hard_frac=args.hard_neg,
+                     olcek_duzey=[tuple(float(v) for v in x.split(":")) for x in args.olcek_duzey.split(",") if x]
+                     if getattr(args, "olcek_duzey", "") else None,
+                     tatli=tuple(float(v) for v in args.tatli.split(",")) if getattr(args, "tatli", "") else None,
+                     ust_kural=getattr(args, "ust_kural", "yoksay"),
+                     kopya_p=getattr(args, "kopya", 0.0), kopya_setler_arasi=getattr(args, "kopya_setler_arasi", False),
+                     ogretmen=getattr(args, "ogretmen", "") or None, kd_min_skor=getattr(args, "kd_min_skor", 0.0),
+                     olcekler=[int(k) for k in model.yapi.gorunum] if plan is not None else None,
+                     kapsam_dosya=str(kapsam_f) if plan is not None else None,
+                     olcek_u=float(plan["u"]) if plan is not None else 16.0, kapsam_kat=getattr(args, "olcek_kapsam_kat", 1.5))
     sampler = None
     if args.set_us > 0:                                                  # §67 (H17): set dengeli örnekleme
         from collections import Counter
@@ -900,43 +1620,115 @@ def main(argv=None) -> int:
     t_win, it_win, t_ckpt = t0, it, t0
     eval_spent = 0.0                                                     # değerlendirme/kayıt süresi (eğitim sayılmaz)
     train_sec = lambda: train_sec0 + (time.time() - t0) - eval_spent
+    gn_kayit = []                                                        # §111 kurtarma: en yeni kopyanın gradyan normu (100 adımda bir)
+    if getattr(args, "buyume_dongu", False) and dd.get("hemen_buyu"):    # §111 kurtarma aracı: devamın ilk adımında büyü
+        log("  §111 kurtarma: kontrol noktası 'hemen büyü' istiyor → plan sırasındaki ölçekte kopya ekleniyor")
+        if not buyu(None):
+            dd["hemen_buyu"] = False
     last_eval_sec = train_sec0
     use_prog = args.hours > 0
     run_sum, run_n = torch.zeros(4, device=device), 0
+    birik, pos_ema = 0, None                                             # §105 H89
+    adim_rng = random.Random(args.seed + 1060)                           # §106 H85
+    kirp_gruplar = None
+    if getattr(args, "kirpma_grup", False):                              # α · diğer çekirdek · kodlayıcı · başlık
+        adl = dict(model.named_parameters())
+        sec = lambda f: [p_ for n_, p_ in adl.items() if p_.requires_grad and f(n_)]
+        kod = lambda n_: n_.startswith(("encoder", "to_photo", "adapt_c", "faz_delta", "bridge"))
+        bas = lambda n_: n_.startswith("head")
+        kirp_gruplar = [g_ for g_ in (sec(lambda n_: n_ == "alpha_raw"), sec(kod), sec(bas),
+                                      sec(lambda n_: n_ != "alpha_raw" and not kod(n_) and not bas(n_))) if g_]
     model.train()
     finished = lambda: it >= args.iters or (use_prog and args.lr_dongu_saat <= 0
                                             and progress(it, train_sec(), args) >= 1.0)         or (getattr(args, "toplam_saat", 0) > 0 and train_sec() >= args.toplam_saat * 3600) or stop_flag[0]
     while not finished():
-        for tiles, boxes, tg in loader:
+        for item in loader:
+            tiles, boxes, tg = item[0], item[1], item[2]
+            soft = item[3] if len(item) > 3 else None                  # §105 H88
             if finished():
                 break
-            if args.plato > 0:                                         # §67: ısınma + sabit × plato ölçeği
+            if getattr(args, "buyume_dongu", False):                    # §110 Aşama 4: her yapı değişikliğinden sonra yeniden ısınma
+                lr_now = args.lr * min(1.0, (it - dd["isinma_bas"] + 1) / max(1, args.warmup)) * lr_scale
+            elif args.plato > 0:                                       # §67: ısınma + sabit × plato ölçeği
                 lr_now = (args.lr * (it + 1) / args.warmup if it < args.warmup else args.lr) * lr_scale
             else:
                 lr_now = lr_at(it, args, progress(it, train_sec(), args) if use_prog else None)
             for g in opt.param_groups:
                 g["lr"] = lr_now * g.get("mult", 1.0)
             nb = dict(device=device, non_blocking=True)
-            outp = model(tiles.to(**nb))
-            heat, reg, pos = (t.to(**nb) for t in tg[:3])
-            L = detection_loss(outp, heat, reg, pos, regm=tg[3].to(**nb) if len(tg) > 3 else None,
-                               w_giou=args.giou, w_size=args.w_size, qreg=tg[4].to(**nb) if len(tg) > 5 else None,
-                               qm=tg[5].to(**nb) if len(tg) > 5 else None)
-            opt.zero_grad(set_to_none=True)
-            L["total"].backward()
-            torch.nn.utils.clip_grad_norm_(params, 5.0)
+            if getattr(args, "rastgele_adim", ""):                     # §106 H85: yığın başına T
+                lo_, hi_ = (int(x) for x in args.rastgele_adim.split(","))
+                model.adim_override = adim_rng.randint(lo_, hi_)
+            if getattr(args, "vekil_gradyan", 0) > 0:                  # §103 H84: son %20'de γ → 0 (yanlı gradyanı temizle)
+                model.vekil_carpan = 1.0 if it < 0.8 * args.iters else 0.0
+            K_ = max(1, getattr(args, "grad_birik", 1))
+            if birik == 0:
+                opt.zero_grad(set_to_none=True)
+            L, pos_ema = ileri_geri(model, tiles, tg, soft, args, nb, pos_ema, K_)   # §110 A2: mikro yığın seçeneği
+            birik += 1
+            if birik < K_:
+                continue
+            birik = 0
+            if eski_adlar and it < args.yalniz_yeni_kol:                 # §101: önce yalnız yeni kol öğrenir
+                for n_, p_ in model.named_parameters():
+                    if n_ in eski_adlar:
+                        p_.grad = None
+            if kirp_gruplar:                                           # §105 H89b: grup başına kırpma
+                for grp in kirp_gruplar:
+                    torch.nn.utils.clip_grad_norm_(grp, getattr(args, "kirpma", 5.0))
+            else:
+                torch.nn.utils.clip_grad_norm_(params, getattr(args, "kirpma", 5.0))
             opt.step()
+            model.adim_override = None                                 # §106 H85: değerlendirme hep --steps ile
             if ema_pairs:                                              # §67: EMA ← d·EMA + (1 − d)·model
                 with torch.no_grad():
                     torch._foreach_mul_([e for e, _ in ema_pairs], args.ema)
                     torch._foreach_add_([e for e, _ in ema_pairs], [m_.detach() for _, m_ in ema_pairs],
                                         alpha=1 - args.ema)
             it += 1
+            if getattr(args, "olcum_cik", 0) > 0:                       # §110 ölçüm: ısınmadan sonra hız, sonunda bellek → çık
+                if it - start == 10:
+                    if device.type == "cuda":
+                        torch.cuda.synchronize()
+                    olc_t0 = time.time()
+                if it - start >= args.olcum_cik + 10:
+                    if device.type == "cuda":
+                        torch.cuda.synchronize()
+                    sn = (time.time() - olc_t0) / args.olcum_cik
+                    tepe_egitim = torch.cuda.max_memory_reserved() / 2 ** 30 if device.type == "cuda" else None
+                    deg_ek = {}
+                    if getattr(args, "olcum_deg", 0) > 0:               # §110 tavan: değerlendirme AYNI süreçte, eğitim belleği tutulurken
+                        t_d = time.time()
+                        if ema is not None:
+                            with torch.no_grad():
+                                for be, bm in zip(ema.buffers(), model.buffers()):
+                                    be.copy_(bm)
+                            r_d = evaluate(ema, val_sub[:args.olcum_deg], ch, device, pad_mode=args.pad)
+                        else:
+                            r_d = evaluate(model, val_sub[:args.olcum_deg], ch, device, pad_mode=args.pad)
+                        if device.type == "cuda":
+                            torch.cuda.synchronize()
+                        deg_ek = {"deg_goruntu": args.olcum_deg, "deg_sn": round(time.time() - t_d, 1), "deg_mAP50": r_d["mAP50"],
+                                  "deg_chunk": EVAL_CHUNK}
+                    olc = {"it_s": 1 / sn, "sn_it": sn, "olcum_it": args.olcum_cik, "yigin": args.batch, **deg_ek,
+                           "mikro_yigin": getattr(args, "mikro_yigin", 0), "kontrol_noktasi": getattr(args, "kontrol_noktasi", 0),
+                           "bf16_durum": getattr(args, "bf16_durum", False), "kopya_yapi": getattr(args, "kopya_yapi", ""),
+                           "max_reserved_gb": tepe_egitim,
+                           "max_reserved_toplam_gb": torch.cuda.max_memory_reserved() / 2 ** 30 if device.type == "cuda" else None,
+                           "max_allocated_gb": torch.cuda.max_memory_allocated() / 2 ** 30 if device.type == "cuda" else None}
+                    (out / "olcum.json").write_text(json.dumps(olc, ensure_ascii=False, indent=1), encoding="utf-8")
+                    log(f"ölçüm: {olc}")
+                    return 0
             # Kayıplar GPU'da biriktirilir; her iterasyonda .item()/isfinite ile GPU'yu beklemek CPU ile GPU'nun
             # üst üste çalışmasını engelliyordu. NaN kontrolü 100 iterasyonda bir yapılır.
             run_sum += torch.stack([L["total"].detach(), L["heat"], L["offset"], L["size"]])
             run_n += 1
 
+            if ((it % 100 == 0 or (args.eval_every > 0 and it % args.eval_every == 0))          # §111 kurtarma (#22)
+                    and getattr(model, "kopyalar", None) is not None and model.yapi.K > 1):
+                with torch.no_grad():
+                    g2_ = [p_.grad.float().pow(2).sum() for p_ in model.kopyalar[-1].parameters() if p_.grad is not None]
+                    gn_kayit.append(float(torch.stack(g2_).sum().sqrt()) if g2_ else 0.0)
             if it % 100 == 0:
                 m = (run_sum / run_n).tolist()
                 run_sum.zero_()
@@ -986,7 +1778,8 @@ def main(argv=None) -> int:
                 eval_spent += time.time() - t_h
             if args.hard_neg > 0 and it % args.mine_every == 0:          # H5: zor negatif havuzunu yenile
                 t_m = time.time()
-                n_pool = mine_hard_negatives(model, train_imgs, ch, device, args, out / "zor_negatif.pt")
+                n_pool = mine_hard_negatives(model, [q_ for q_ in train_imgs if q_ not in etiketsiz], ch, device, args,
+                                             out / "zor_negatif.pt")       # §105: etiketsiz kareler zor negatif olmaz
                 log(f"  zor negatif havuzu: {n_pool} konum ({time.time() - t_m:.0f} sn)")
                 eval_spent += time.time() - t_m
             if args.eval_minutes > 0:
@@ -1017,7 +1810,31 @@ def main(argv=None) -> int:
                     best = r["mAP50"]
                     save(out / "best.pt", ema if ema is not None else model, opt, it, best, args, last_eval_sec,
                          ema_agirlik=ema is not None)
-                if args.plato > 0 and it >= args.warmup:                  # §67: dinamik öğrenme oranı
+                from flybrain.buyume import KopyaBeyin as _KB
+                if getattr(args, "dondur_en_iyi", False) and getattr(args, "buyume_dongu", False):   # §111 kurtarma: yapının en iyisi
+                    ye_ = dd.get("yapi_en_iyi")
+                    if ye_ is None or r["mAP50"] > ye_["skor"]:
+                        m_y = ema if ema is not None else model
+                        torch.save({"model": m_y.state_dict(), "iter": it, "skor": r["mAP50"],
+                                    "yapi": model.yapi.json() if isinstance(model, _KB) else ""}, out / "yapi_en_iyi.pt")
+                        dd["yapi_en_iyi"] = {"skor": r["mAP50"], "it": it}
+                if isinstance(model, _KB) and model.yapi.K > 1:              # §111 kurtarma (#22): kapılar + en yeni kopyanın gradyanı
+                    kp_ = model.kapi_degerleri()
+                    son_ = model.yapi.K
+                    gn_ = gn_kayit[:]
+                    gn_kayit.clear()
+                    log("  kapılar: " + ", ".join(f"k{c_} {v_:.3f} ({t_})" for c_, t_, v_ in kp_)
+                        + (f" · kopya {son_} gradyan normu ort {sum(gn_) / len(gn_):.2e} (en küçük {min(gn_):.1e}, {len(gn_)} ölçüm)"
+                           if gn_ else ""))
+                    if son_ not in model.yapi.dondurulmus:
+                        if gn_ and max(gn_) == 0:
+                            log(f"  UYARI: en yeni kopya {son_} gradyan almıyor (son {len(gn_)} ölçümde 0)")
+                        kg_ = [v_ for c_, t_, v_ in kp_ if c_ == son_ and t_ == "grup"]
+                        if kg_ and kg_[0] < 0.01:
+                            log(f"  UYARI: en yeni kopya {son_}'ün grup kapısı kapanıyor (a = {kg_[0]:.4f})")
+                if getattr(args, "buyume_dongu", False):                  # §110 Aşama 4: plato → büyüme / budama (lr düşürmek yerine)
+                    dongu_adimi(r["mAP50"])
+                elif args.plato > 0 and it >= args.warmup:                # §67: dinamik öğrenme oranı
                     bad = 0 if improved else bad + 1
                     if bad >= args.plato:
                         taban = getattr(args, "plato_taban", 0.0)                # §75: tabanda kalır, erken durma yok
@@ -1043,6 +1860,9 @@ def main(argv=None) -> int:
     splits = [s for s in args.final_splits.split(",") if s]
     log(f"son değerlendirme (en iyi model, tam {' + '.join(splits)})")
     ck = torch.load(out / "best.pt", map_location="cpu", weights_only=False)
+    if ck["args"].get("kopya_yapi", "") != getattr(args, "kopya_yapi", ""):   # §110 Aşama 4: en iyi model başka yapıda (büyüme / budamadan önce)
+        model = build(argparse.Namespace(**ck["args"]), device)
+        log(f"  en iyi model başka yapıda (it {ck['iter']}): {ck['args'].get('kopya_yapi') or 'tek kopya'}")
     model.load_state_dict(ck["model"])
     res = {"name": name, "best_iter": ck["iter"], "parametreler": model.n_parameters(),
            **{s: evaluate(model, val_imgs if s == "val" else list_images(args.modality, s), ch, device,

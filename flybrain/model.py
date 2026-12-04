@@ -33,6 +33,25 @@ class ModelConfig:
     steps: int = 10                   # zaman adımı T (derinlik 4–5 sinaps → ≥ 5)
     weight_norm: str = "in_syn"       # in_syn | l2 (G6: Σw²=1, Xavier benzeri) | none
     activation: str = "relu"          # relu | sat (G6: doymalı oran, tanh(relu(v)) ∈ [0, 1); gerçek nöronlar gibi)
+                                      # §98 (tip başına parametreli, r = relu(v)):
+                                      #   sat_iki   tanh(r) − κ·tanh(relu(−v))     (κ ≥ 0, başta ≈ 0,018)
+                                      #   sat_tavan ρ·tanh(r/ρ)                     (ρ başta 1 → sat ile özdeş)
+                                      #   nr        rⁿ/(rⁿ + cⁿ) (Naka–Rushton)      (n ≥ 1 başta ≈ 1,018; c başta 1)
+                                      #   sat_bol   tanh(r / (1 + m/σ)), m = karoda aynı tipin ortalama r'si (σ başta 10)
+    readout_sets: str = "kv"          # §98: başlığın okuduğu yerler: k kolonsal tipler, v VPN (çıkış) tipleri, m merkez beyin
+                                      # tipleri (alıcı alanla kolona yansıtılır, VPN ile aynı yöntem). kv = eski davranış.
+                                      # §101 H75: i = optik lobun okunmayan iç nöronları (kolonsuz, VPN değil, girdi değil,
+                                      # merkez değil; 229 tip), VPN ile aynı yöntemle kolona yansıtılır.
+    readout_i_depth: int = 1          # H75 sıkı varyant: girdi nöronlarına en kısa yolu bundan kısa olan iç nöron okunmaz
+    readout_i_power: float = 1.0      # H75: iç okuma ağırlıkları w^γ ile yeniden normlanır (γ > 1 alanı keskinleştirir)
+    readout_steps: str = ""           # §101 H76: ek okuma adımları, ör. "4,7": o adımların kolonsal tipleri ayrı kol (0'dan)
+    surrogate_gamma: float = 0.0      # §103 H84: vekil gradyan; relu'nun geri geçişinde v ≤ 0 için γ/(1+|v|)² (ileri geçiş aynı)
+    divisive: bool = False            # §103 H83: bölücü baskılama, rec − ρ_k·E·I/(1+I), ρ = tanh(ρ_ham) post tip başına (başta 0)
+    dir_synapse: bool = False         # §103 H82: sinaps gücü × exp(δ[tip çifti, yön kutusu]), 9 kutu (merkez, 6 yön, uzak, yok)
+    glut_sign: bool = False           # §106 H86: presinaptik tipi GLUT olan tip çiftlerinde işaret öğrenilir: |w|·(2σ(g) − 1), g başta −3
+    masked_aux: float = 0.0           # §106 H90: > 0 ise eğitimde maskeli kolon tahmini (yardımcı kayıp ağırlığı, ör. 0,2)
+    phase_input: int = 0              # §104 H79: faz kodlu giriş; S > 0 faz, adımlar S ardışık pencereye bölünür, faz k sürüşü
+                                      # = to_photo(h) + Δ_k(h), Δ_k sıfırdan (başlangıçta sabit girdiyle birebir aynı)
     init_gain: float = 0.8            # tüm α = g → her nöronun |girdi ağırlıkları| toplamı g (<1: kararlı)
     init_leak: float = 0.5            # λ = dt/τ başlangıcı
     init_bias: float = 0.1
@@ -112,6 +131,8 @@ HIZ80 = os.environ.get("FLYBRAIN_HIZ80", "1") == "1"
 # 256 karoluk yığın RGB'de ~8 GB açıp GPU belleğini taşırıyordu (val800 83 → 600 sn); büyük yığın parçalara bölünür
 # (örnek başına hesap → sonuç aynı). 64 M ≈ eski yolun tek bakış tepe belleği; eğitim yığını (32) bölünmez.
 FUSED_ELEMS = 64_000_000
+ACTIVATIONS = ("relu", "sat", "sat_iki", "sat_tavan", "nr", "sat_bol")    # §98
+READOUT_CHUNK = 32                       # §98: kv dışı okuma kümelerinde gradyansız okuma + başlık bu kadar karoluk parçalarla
 
 SDDMM_CHUNK = 32
 _ZEROS: dict = {}   # cuSPARSE SDDMM yığın büyüdükçe orantısız yavaşlıyor (4× karo → 8× süre); parçalı çalıştırılır
@@ -192,6 +213,62 @@ def _transpose_csr(crow: torch.Tensor, col: torch.Tensor, val: torch.Tensor, n_c
 def _csr(rows: np.ndarray, cols: np.ndarray, n_rows: int):
     """(rows, cols) satır-sıralı olmalı → crow."""
     return torch.as_tensor(np.r_[0, np.cumsum(np.bincount(rows, minlength=n_rows))], dtype=torch.long)
+
+
+class _VekilRelu(torch.autograd.Function):
+    """§103 H84: ileri geçiş relu(v) (birebir); geri geçişte türev 1[v>0] + γ·1[v≤0]/(1+|v|)² (sessiz nöronlardan geri akış)."""
+
+    @staticmethod
+    def forward(ctx, v, gamma: float):
+        ctx.save_for_backward(v)
+        ctx.gamma = gamma
+        return torch.relu(v)
+
+    @staticmethod
+    def backward(ctx, g):
+        (v,) = ctx.saved_tensors
+        d = (v > 0).to(g.dtype) + ctx.gamma * (v <= 0).to(g.dtype) / (1 + v.abs()) ** 2
+        return g * d, None
+
+
+def _yon_kutulari(c: Connectome, cc: Connectome) -> np.ndarray:
+    """§103 H82: her kenarın (cc'nin kenarları) yön kutusu 0–8. Nöron konumu hex biriminde (komşu kolon uzaklığı 1): kolonu
+    varsa kolon merkezi, yoksa alıcı alanının (4 adım) ağırlık merkezi (kütlenin ≥ %80'i tek gözdeyse); Δ = konum(pre) −
+    konum(post). Kutu: 0 merkez (|Δ| < 0,5), 1–6 altı altıgen komşu yönü (0,5–2,5), 7 uzak (> 2,5), 8 yok (konum yok ya da iki
+    göz arası). Sol lob aynalanmaz: FlyWire'ın (p, q) eşlemesi aynalamayı zaten yapıyor (Mi4 → T4a ve Mi9 → T4a iki lobda aynı
+    kutuda; aynalanınca sol lob ters düşüyor, §103 ölçümü)."""
+    cols = c.columns
+    hx, hy = cols.hex_x.to_numpy(), cols.hex_y.to_numpy()
+    Ce, N = c.n_eye_columns, c.n_neurons
+    col = c.neuron_column
+    R = c.receptive_fields(4)
+    goz = np.full(N, -1)
+    px, py = np.full(N, np.nan), np.full(N, np.nan)
+    k = col >= 0
+    goz[k] = (col[k] >= Ce).astype(int)
+    px[k], py[k] = hx[col[k] % Ce], hy[col[k] % Ce]
+    mr, ml = R[:, :Ce].sum(1), R[:, Ce:2 * Ce].sum(1) if R.shape[1] > Ce else np.zeros(N)
+    tot = mr + ml
+    for e, m_, sl in ((0, mr, slice(0, Ce)), (1, ml, slice(Ce, 2 * Ce))):
+        sec = ~k & (tot > 0) & (m_ / np.maximum(tot, 1e-12) >= 0.8)
+        if not sec.any():
+            continue
+        w = R[sec][:, sl]
+        w = w / w.sum(1, keepdims=True)
+        goz[sec] = e
+        px[sec], py[sec] = w @ hx, w @ hy
+    d = np.sqrt((hx[:, None] - hx[None]) ** 2 + (hy[:, None] - hy[None]) ** 2)
+    i0 = int(np.argmin((hx - hx.mean()) ** 2 + (hy - hy.mean()) ** 2))
+    nb = np.flatnonzero(np.abs(d[i0] - 1) < 0.05)
+    aci = np.sort(np.degrees(np.arctan2(hy[nb] - hy[i0], hx[nb] - hx[i0])) % 360)      # altı komşu yönü
+    pre, post = cc.pre, cc.post
+    ok = (goz[pre] >= 0) & (goz[pre] == goz[post])
+    dx, dy = px[pre] - px[post], py[pre] - py[post]
+    r = np.sqrt(dx ** 2 + dy ** 2)
+    a = np.degrees(np.arctan2(dy, dx)) % 360
+    yon = np.argmin(np.abs(((a[:, None] - aci[None]) + 180) % 360 - 180), 1) + 1
+    b = np.where(r < 0.5, 0, np.where(r <= 2.5, yon, 7))
+    return np.where(ok, b, 8).astype(np.int64)
 
 
 def _inv_softplus(y: float) -> float:
@@ -277,6 +354,51 @@ class FlyEyeDetector(nn.Module):
         if cfg.stp:                                                   # H53: özdeşlik başlangıcı φ = 0 (tanh'ın en dik yeri)
             self.stp_phi = nn.Parameter(torch.zeros(c.n_types), requires_grad=train)
             self.stp_tau = nn.Parameter(torch.zeros(c.n_types), requires_grad=train)
+        if cfg.activation not in ACTIVATIONS:
+            raise ValueError("activation: " + " | ".join(ACTIVATIONS))
+        if cfg.activation not in ("relu", "sat") and (d > 1 or cfg.act_soft):
+            raise ValueError("§98 aktivasyonları yalnız d = 1 ve --yumusak olmadan")
+        nt = c.n_types                                                # §98: sabit başlangıçlar (rastgele sayı çekilmez)
+        if cfg.activation == "sat_iki":                               # κ = softplus(raw) ≥ 0, başta ≈ 0,018
+            self.act_kappa_raw = nn.Parameter(torch.full((nt,), -4.0), requires_grad=train)
+        elif cfg.activation == "sat_tavan":                           # ρ = softplus(raw), başta 1
+            self.act_rho_raw = nn.Parameter(torch.full((nt,), _inv_softplus(1.0)), requires_grad=train)
+        elif cfg.activation == "nr":                                  # n = 1 + softplus(raw) ≈ 1,018; c = softplus(raw) = 1
+            self.act_n_raw = nn.Parameter(torch.full((nt,), -4.0), requires_grad=train)
+            self.act_c_raw = nn.Parameter(torch.full((nt,), _inv_softplus(1.0)), requires_grad=train)
+        elif cfg.activation == "sat_bol":                             # σ = softplus(raw), başta 10
+            self.act_sigma_raw = nn.Parameter(torch.full((nt,), _inv_softplus(10.0)), requires_grad=train)
+            self.register_buffer("type_cnt", torch.bincount(self.type_id, minlength=self._n_types).float().clamp(min=1),
+                                 persistent=False)
+        self.vekil_carpan = 1.0                                       # §103 H84: eğitim döngüsü son %20'de 0 yapar
+        if (cfg.surrogate_gamma > 0 or cfg.divisive or cfg.dir_synapse) and (d > 1 or cfg.shunt):
+            raise ValueError("§103 seçenekleri yalnız d = 1 ve şantsız")
+        if cfg.divisive:                                              # H83: ρ_ham = 0 → tam olarak eski toplamsal model
+            self.div_rho = nn.Parameter(torch.zeros(nt), requires_grad=train)
+        if cfg.dir_synapse:                                           # H82: (tip çifti, yön kutusu) grubu başına δ, başta 0
+            kutu = _yon_kutulari(c, cc)
+            grup, inv = np.unique(cc.pair.astype(np.int64) * 9 + kutu, return_inverse=True)
+            self.register_buffer("pb", torch.as_tensor(inv))
+            self.dir_delta = nn.Parameter(torch.zeros(len(grup)), requires_grad=train)
+            self.dir_bins = np.bincount(kutu, minlength=9)            # rapor için
+        self.adim_override = None                                     # §106 H85: eğitimde rastgele okuma adımı (döngü atar)
+        self.kn_adim = 0                                              # §110 A1: gradyan kontrol noktası (k adımda bir; 0 kapalı)
+        self.pr_anahtar = None                                        # §110 H101: [len(pr_idx)] sabit çarpan (kopyalarda tampon)
+        self.bf16_durum = False                                       # §110 B1: geri yayılım için saklanan [N, B] durumlar bf16
+        # §110 Aşama 4 K2 (parça önemi, 109 §5.6 "çıkışı ortalamayla değiştir"): düz öznitelikler (state_dict'e girmez), varsayılan None = eski yol
+        self.ablasyon = None        # (idx LongTensor [n], v_ort [T+1, n]): bu nöronların durumu her adımın başında görüntü ortalamasıyla değiştirilir
+        self.ort_kayit = None       # {"s": [T+1, N], "n": int}: adım başı durumların toplamı (ortalama için)
+        self.girdi_ablasyon = None  # [n_pr]: göz parçası — girdi nöronlarına giden ham sürüş ortalamasıyla (anahtardan önce)
+        self.girdi_kayit = None     # {"s": [n_pr], "n": int}
+        if cfg.glut_sign:                                             # H86: glutamat çiftlerinin işareti öğrenilebilir
+            if d > 1:
+                raise ValueError("glut_sign yalnız d = 1")
+            glut = c.nodes.type_nt.astype(str).to_numpy() == "GLUT"
+            ge = np.flatnonzero(glut[cc.pre])
+            cifler, gidx = np.unique(cc.pair[ge], return_inverse=True)
+            self.register_buffer("glut_kenar", torch.as_tensor(ge))
+            self.register_buffer("glut_cift", torch.as_tensor(gidx))
+            self.glut_g = nn.Parameter(torch.full((len(cifler),), -3.0), requires_grad=train)
         if cfg.modulators:                                            # H45: modülatör tip j → innerve ettiği tip k
             tnt = c.nodes.type_nt.astype(str).to_numpy()
             tid = c.nodes.type_id.to_numpy()
@@ -340,6 +462,23 @@ class FlyEyeDetector(nn.Module):
         self.bridge = nn.Linear(cfg.encoder_hidden, cfg.bridge_dim) if cfg.bridge_dim > 0 else None
         if not cfg.core:
             self.to_photo.requires_grad_(False)                          # çekirdeksizde kullanılmıyor
+        self.maske_kod = None
+        if cfg.masked_aux > 0:                                           # §106 H90: okuma özelliklerinden kolon sürüşü tahmini
+            if not cfg.superposition or cfg.phase_input > 0 or cfg.readout_steps:
+                raise ValueError("H90 yalnız süperpozisyonla (faz girişi ve ek okuma adımları olmadan)")
+        self.faz_delta = None
+        if cfg.phase_input > 0:                                          # §104 H79: faz başına sıfırdan doğrusal fark
+            if not cfg.superposition or cfg.lamina_weights or cfg.microsaccade_views or cfg.channels > 1:
+                raise ValueError("faz kodlu giriş yalnız süperpozisyonla (lamina ağırlığı / mikrosakkad bakışı olmadan, d = 1)")
+            self.faz_delta = nn.ModuleList()
+            for _ in range(cfg.phase_input):
+                lin = nn.Linear(cfg.encoder_hidden, self.n_in_kinds)
+                nn.init.zeros_(lin.weight)
+                nn.init.zeros_(lin.bias)
+                self.faz_delta.append(lin)
+            boy = [len(x) for x in np.array_split(np.arange(cfg.steps), cfg.phase_input)][::-1]   # T=10, S=3 → 3, 3, 4
+            self.register_buffer("faz_adim", torch.as_tensor(np.concatenate([np.full(n, i) for i, n in enumerate(boy)])),
+                                 persistent=False)                       # §99: {1–3}, {4–6}, {7–10}
 
         # --- okuma 1: kolon × kolonsal tip ortalaması
         self.columnar_types = c.columnar_types
@@ -385,16 +524,54 @@ class FlyEyeDetector(nn.Module):
             self.register_buffer(f"{k}_col_t", cc, persistent=False)
             self.register_buffer(f"{k}_val_t", cv, persistent=False)
 
+        # --- okuma 3 (§98): merkez beyin tipleri, alıcı alan ağırlıklı ortalama (VPN ile aynı yöntem). Tamponlar kalıcı
+        #     değil (kontrol noktasına yazılmaz, konnektomdan yeniden kurulur).
+        sets = cfg.readout_sets
+        if not sets or set(sets) - set("kvmi") or len(set(sets)) != len(sets):
+            raise ValueError("readout_sets: k (kolonsal), v (VPN), m (merkez), i (iç) harflerinden, ör. kv | kvm | kvi | m")
+        steps_ek = [int(x) for x in cfg.readout_steps.split(",") if x.strip()]          # §101 H76
+        if steps_ek and ("k" not in sets or any(x < 1 or x >= cfg.steps for x in steps_ek)):
+            raise ValueError("readout_steps: kolonsal okuma (k) ister; adımlar 1 … T−1")
+        self.readout_steps_ek = steps_ek
+        genis = sets != "kv" or bool(steps_ek)
+        if genis and (d > 1 or cfg.bridge_dim > 0 or not cfg.core):
+            raise ValueError("§98/§101 okuma kümeleri yalnız d = 1, köprüsüz, çekirdekli modelde")
+        self.central_types, self.inner_types = [], []
+        if "m" in sets:
+            cen = c.central_neurons
+            if len(cen) == 0:
+                raise ValueError("merkez okuması merkezli konnektom ister (--merkez ya da --iki-lob)")
+            self.central_types = self._rf_okuma("rm", c, cen, C, N, cfg.rf_hops, cfg.rf_min, 1.0)
+        if "i" in sets:                                                   # §101 H75
+            self.inner_types = self._rf_okuma("ri", c, self._ic_noronlar(c, cfg.readout_i_depth), C, N, cfg.rf_hops,
+                                              cfg.rf_min, cfg.readout_i_power)
+        sizes = {"k": n_ct, "v": len(self.output_types), "m": len(self.central_types), "i": len(self.inner_types)}
+        self.feature_groups, pos = {}, 0                                  # okuma çıktısında grup → (başlangıç, son)
+        for ch in "kvmi":                                                 # sıra her zaman k, v, m, i, sonra k@adım
+            if ch in sets:
+                self.feature_groups[ch] = (pos, pos + sizes[ch] * cfg.channels)
+                pos += sizes[ch] * cfg.channels
+        for x in steps_ek:
+            self.feature_groups[f"k@{x}"] = (pos, pos + n_ct)
+            pos += n_ct
+
         # --- tespit başlığı
         feat = ((n_ct + len(self.output_types)) * cfg.channels + cfg.bridge_dim) if cfg.core else cfg.bridge_dim
-        self.n_features = feat
+        self.n_features = feat                                            # okuma çıktısının genişliği
+        head_context = cfg.head_context
+        if genis:                                                         # §98: ana blok = okunan k / v; yoksa m (ya da i)
+            feat = sum(sizes[ch] for ch in "kv" if ch in sets) or sizes["m"] or sizes["i"]
+            self.n_features = pos
+            if "k" not in sets and head_context != "none":                # komşu kolu kolonsal tiplere bakar → kolonsal
+                head_context = "none"                                     # okunmuyorsa doğrusal başlık
         H = cfg.head_hidden
         n_out = 6 if cfg.quality else 5
         if cfg.readout_norm not in ("layer", "batch"):
             raise ValueError("readout_norm: layer | batch")
         norm = (lambda f: FeatureNorm(f)) if cfg.readout_norm == "batch" else (lambda f: nn.LayerNorm(f))
         self.head_nb = None
-        if cfg.head_context == "hex7d":                         # §71 H56b: doğrusal okuma + komşu kolonların kolon
+        self.head_nb2 = None
+        if head_context in ("hex7d", "hex19d"):                 # §71 H56b: doğrusal okuma + komşu kolonların kolon
             self.head_in = None                                 # tipleri (köprü yok, ara katman yok; komşu kolu 0'dan)
             self.head = nn.Sequential(norm(feat), nn.Linear(feat, n_out))
             nb = torch.as_tensor(self.eye.neighbors())                          # [C_göz, 6]
@@ -405,29 +582,102 @@ class FlyEyeDetector(nn.Module):
             self.head_nb_norm = nn.LayerNorm(n_ct * cfg.channels, elementwise_affine=False)
             self.head_nb = nn.Linear(6 * n_ct * cfg.channels, n_out, bias=False)
             nn.init.zeros_(self.head_nb.weight)
-        elif cfg.head_context == "none" and H == 0:              # doğrusal okuma (flyvis gibi): bütün doğrusal
+        if head_context == "hex19d":                            # §101 H77b: ikinci halkanın 12 komşusu, yalnız log boyut
+            nb2 = torch.as_tensor(self.eye.neighbors2()[:, 6:])                   # [C_göz, 12]
+            if self.n_eyes == 2:
+                nb2 = torch.cat([nb2, torch.where(nb2 >= 0, nb2 + self.n_eye_columns, nb2)])
+            self.register_buffer("nb2_idx", torch.where(nb2 >= 0, nb2, torch.full_like(nb2, C)), persistent=False)
+            self.head_nb2 = nn.Linear(12 * n_ct * cfg.channels, 2, bias=False)    # 0'dan → başlangıçta hex7d ile aynı
+            nn.init.zeros_(self.head_nb2.weight)
+        if head_context in ("hex7d", "hex19d"):
+            pass
+        elif head_context == "none" and H == 0:                  # doğrusal okuma (flyvis gibi): bütün doğrusal
             self.head_in = None                                 # olmayan iş çekirdekte (B5/B6)
             self.head = nn.Sequential(norm(feat), nn.Linear(feat, n_out))
-        elif cfg.head_context == "none":
+        elif head_context == "none":
             self.head_in = None
             self.head = nn.Sequential(nn.LayerNorm(feat), nn.Linear(feat, H), nn.ReLU(), nn.Linear(H, n_out))
-        elif cfg.head_context in ("hex7", "hex19"):
+        elif head_context in ("hex7", "hex19"):
             nb = torch.as_tensor(self.eye.neighbors() if cfg.head_context == "hex7" else self.eye.neighbors2())
             self.head_in = nn.Sequential(nn.LayerNorm(feat), nn.Linear(feat, H), nn.ReLU())
             self.head = nn.Sequential(nn.Linear((nb.shape[1] + 1) * H, H), nn.ReLU(), nn.Linear(H, n_out))
             self.register_buffer("nb_idx", torch.where(nb >= 0, nb, torch.full_like(nb, C)), persistent=False)
         else:
-            raise ValueError("head_context: none | hex7 | hex19 | hex7d")
+            raise ValueError("head_context: none | hex7 | hex19 | hex7d | hex19d")
         nn.init.constant_(self.head[-1].bias, 0.0)
         with torch.no_grad():
             self.head[-1].bias[0] = -4.0                              # başlangıçta "insan yok" (odak kaybı için)
+        self.head_m = None                                            # §98 M1: merkez bloğu ayrı LayerNorm + doğrusal,
+        if "m" in sets and ("k" in sets or "v" in sets):              # ağırlıklar 0'dan → başlangıç çıktısı kv ile aynı
+            self.head_m = nn.Sequential(nn.LayerNorm(sizes["m"]), nn.Linear(sizes["m"], n_out, bias=False))
+            nn.init.zeros_(self.head_m[-1].weight)
+        ek_kol = lambda f: nn.Sequential(nn.LayerNorm(f), nn.Linear(f, n_out, bias=False))
+        self.head_i = None                                            # §101 H75: iç tipler, aynı kalıp (0'dan)
+        if "i" in sets and set(sets) - {"i"}:
+            self.head_i = ek_kol(sizes["i"])
+            nn.init.zeros_(self.head_i[-1].weight)
+        self.head_t = nn.ModuleDict()                                 # §101 H76: ek adımların kolonsal tipleri (0'dan)
+        for x in steps_ek:
+            self.head_t[f"k{x}"] = ek_kol(n_ct)
+            nn.init.zeros_(self.head_t[f"k{x}"][-1].weight)
+        if cfg.masked_aux > 0:                                           # §106 H90 (başlık özellik genişliği belli olunca)
+            self.maske_kod = nn.Sequential(nn.LayerNorm(feat), nn.Linear(feat, self.n_in_kinds))
+        self._ek = [("m", self.head_m)] if self.head_m is not None else []
+        self._ek += [("i", self.head_i)] if self.head_i is not None else []
+        self._ek += [(f"k@{x}", self.head_t[f"k{x}"]) for x in steps_ek]
         if self._csr_int32:
             self._apply_csr_int32()
+
+    def _rf_okuma(self, k: str, c: Connectome, idx: np.ndarray, C: int, N: int, hops: int, rf_min: float,
+                  power: float) -> list:
+        """§98 / §101: nöron kümesi idx → kolon × tip okuma matrisi (alıcı alan ağırlıklı ortalama; VPN okumasıyla aynı
+        yöntem). Tamponlar `{k}_crow` … kalıcı değil (konnektomdan yeniden kurulur). Döner: tip adları (sütun sırası)."""
+        R = c.receptive_fields(hops)[idx]                                 # [n, C]
+        R[R < rf_min] = 0
+        if power != 1.0:                                                  # H75 keskinleştirme: w^γ (satır başına normlu)
+            R = R ** power
+        typ = c.nodes.type.to_numpy()[idx]
+        tipler = sorted(set(typ))
+        tmap = {t: i for i, t in enumerate(tipler)}
+        tt = np.array([tmap[t] for t in typ])
+        nz_n, nz_c = np.nonzero(R)
+        w = R[nz_n, nz_c]
+        rows = nz_c * len(tmap) + tt[nz_n]                                # satır = kolon·n_tip + tip
+        den = np.bincount(rows, weights=w, minlength=C * len(tmap))
+        w = w / np.maximum(den[rows], 1e-12)
+        o = np.lexsort((nz_n, rows))
+        self.register_buffer(f"{k}_crow", _csr(rows[o], nz_n[o], C * len(tmap)), persistent=False)
+        self.register_buffer(f"{k}_col", torch.as_tensor(idx[nz_n[o]]), persistent=False)
+        self.register_buffer(f"{k}_val", torch.as_tensor(w[o].astype(np.float32)), persistent=False)
+        ct, cc, cv = _transpose_csr(getattr(self, f"{k}_crow"), getattr(self, f"{k}_col"), getattr(self, f"{k}_val"), N)
+        self.register_buffer(f"{k}_crow_t", ct, persistent=False)
+        self.register_buffer(f"{k}_col_t", cc, persistent=False)
+        self.register_buffer(f"{k}_val_t", cv, persistent=False)
+        return tipler
+
+    def _ic_noronlar(self, c: Connectome, depth: int) -> np.ndarray:
+        """§101 H75: optik lobun okunmayan iç nöronları: kolonu yok, VPN değil, merkez değil, girdi nöronu değil ve tipi
+        kolonsal tip değil (kolonu atanmamış kolonsal nöronlar ayrı konu). depth ≥ 2: girdi nöronlarından tek sinapsla
+        beslenenler de çıkar (sıkı varyant)."""
+        N = len(c.nodes)
+        typ = c.nodes.type.to_numpy()
+        girdi = np.zeros(N, bool)
+        girdi[self.pr_idx.cpu().numpy()] = True
+        merkez = np.zeros(N, bool)
+        merkez[c.central_neurons] = True
+        sec = (c.neuron_column < 0) & ~c.nodes.is_output.to_numpy().astype(bool) & ~merkez & ~girdi \
+            & ~np.isin(typ, list(c.columnar_types))
+        if depth >= 2:
+            d1 = np.zeros(N, bool)
+            d1[c.post[girdi[c.pre]]] = True
+            sec &= ~d1
+        return np.flatnonzero(sec)
 
     def _apply_csr_int32(self):
         """§46: CSR satır/sütun indekslerini 32 bit yap (değerler ve sonuçlar aynı)."""
         for name in ("crow", "col", "crow_t", "col_t", "rc_crow", "rc_col", "rc_crow_t", "rc_col_t",
-                     "ro_crow", "ro_col", "ro_crow_t", "ro_col_t"):
+                     "ro_crow", "ro_col", "ro_crow_t", "ro_col_t", "rm_crow", "rm_col", "rm_crow_t", "rm_col_t",
+                     "ri_crow", "ri_col", "ri_crow_t", "ri_col_t"):
             if hasattr(self, name):
                 setattr(self, name, getattr(self, name).to(torch.int32))
 
@@ -439,17 +689,61 @@ class FlyEyeDetector(nn.Module):
     def weights(self) -> torch.Tensor:
         """[E] (d = 1) ya da [E, d]."""
         a = self._sel(nn.functional.softplus(self.alpha_raw), self.pair)
+        if self.cfg.glut_sign or self.cfg.dir_synapse:
+            w = self.wbase * a
+            if self.cfg.dir_synapse:                                  # §103 H82: yön çözünürlüklü güç, δ ∈ [−2, 2]
+                w = w * torch.exp(self._sel(self.dir_delta.clamp(-2.0, 2.0), self.pb))
+            if self.cfg.glut_sign:                                    # §106 H86: GLUT kenarlarda −1 yerine (2σ(g) − 1)
+                f = torch.ones_like(w).index_copy(0, self.glut_kenar,
+                                                   -(2 * torch.sigmoid(self._sel(self.glut_g, self.glut_cift)) - 1))
+                w = w * f
+            return w
         return self.wbase * a if a.dim() == 1 else self.wbase[:, None] * a
+
+    def ek_kayip(self):
+        """§103 H82: δ için küçük L2 cezası (1e-4·Σδ²); §106 H90: son ileri geçişin maskeli kolon kaybı. Yoksa None."""
+        out = None
+        if self.cfg.dir_synapse:
+            out = 1e-4 * self.dir_delta.square().sum()
+        aux = self.__dict__.pop("_aux_kayip", None)
+        if aux is not None:
+            out = aux if out is None else out + aux
+        return out
 
     def head_forward(self, feats: torch.Tensor) -> torch.Tensor:
         """[B, C, F] → [B, C, 5|6]. hex7/hex19: kolonun ve 6/18 komşusunun ara temsilleri birlikte değerlendirilir
-        (göz kenarında olmayan komşu = 0)."""
+        (göz kenarında olmayan komşu = 0). §98 M1: merkez bloğu ayrı kolla eklenir; §101: iç tipler (H75) ve ek adımlar
+        (H76) de ayrı, sıfırdan başlayan kollarla."""
+        if self.head_m is not None and len(self._ek) == 1:                 # §98 M1 yolu (birebir)
+            s0, s1 = self.feature_groups["m"]
+            return self._head_main(feats[..., :s0]) + self.head_m(feats[..., s0:s1])
+        if not self._ek:
+            return self._head_main(feats)
+        ana = min(self.feature_groups[g][0] for g, _ in self._ek)
+        out = self._head_main(feats[..., :ana])
+        for g, kol in self._ek:
+            s0, s1 = self.feature_groups[g]
+            out = out + kol(feats[..., s0:s1])
+        return out
+
+    def read_neurons(self) -> dict:
+        """§98 atlama denetimi: başlığın okuduğu nöron indeksleri, okuma grubuna göre (k kolonsal, v VPN, m merkez, i iç;
+        k@s: s. adımın kolonsal tipleri)."""
+        kaynak = {"k": "rc_col", "v": "ro_col", "m": "rm_col", "i": "ri_col"}
+        return {g: set(getattr(self, kaynak[g.split("@")[0]]).tolist()) for g in self.feature_groups}
+
+    def _head_main(self, feats: torch.Tensor) -> torch.Tensor:
         if self.head_nb is not None:                                         # §71 H56b
             k = self.head_nb_norm.normalized_shape[0]
             fc = self.head_nb_norm(feats[..., :k])                               # kolon tipleri, kolon başına normlu
             fp = torch.cat([fc, fc.new_zeros(fc.shape[0], 1, k)], dim=1)       # "komşu yok" satırı
             ctx = fp[:, self.nb_idx].reshape(fc.shape[0], fc.shape[1], -1)      # [B, C, 6k]
-            return self.head(feats) + self.head_nb(ctx)
+            if self.head_nb2 is None:
+                return self.head(feats) + self.head_nb(ctx)
+            ctx2 = fp[:, self.nb2_idx].reshape(fc.shape[0], fc.shape[1], -1)    # §101 H77b: [B, C, 12k] → log boyut
+            out = self.head(feats) + self.head_nb(ctx)
+            boy = self.head_nb2(ctx2)
+            return torch.cat([out[..., :3], out[..., 3:5] + boy, out[..., 5:]], dim=-1)
         if self.head_in is None:
             return self.head(feats)
         h = self.head_in(feats)                                               # [B, C, H]
@@ -547,8 +841,21 @@ class FlyEyeDetector(nn.Module):
             cache[key] = torch.stack(out).reshape(-1)
         return cache[key]
 
-    def _encode_views_fused(self, tiles: torch.Tensor) -> torch.Tensor:
-        """§80: encode(shift(tiles, bakış)) × 7 ile aynı sürüş [7, B, C, k], tek toplama ve tek kodlayıcı çağrısıyla."""
+    def _faz_surus(self, tiles: torch.Tensor) -> torch.Tensor:
+        """§104 H79: [T, 8, B, C, k] — adım t'de faz k(t)'nin süperpozisyon sürüşü (bakış 7 = 1–6 toplamı)."""
+        h = self._encode_views_fused(tiles, gizli=True)                     # [7, B, C, gizli]
+        taban = self.to_photo(h)
+        fazlar = []
+        for lin in self.faz_delta:
+            v = taban + lin(h)
+            if self.eye_visible is not None:
+                v = v * self.eye_visible[None, None, :, None]
+            fazlar.append(torch.cat([v, v[1:].sum(0)[None]]))
+        return torch.stack(fazlar).index_select(0, self.faz_adim)          # [T, 8, B, C, k]
+
+    def _encode_views_fused(self, tiles: torch.Tensor, gizli: bool = False) -> torch.Tensor:
+        """§80: encode(shift(tiles, bakış)) × 7 ile aynı sürüş [7, B, C, k], tek toplama ve tek kodlayıcı çağrısıyla.
+        gizli=True (§104): to_photo'dan önceki kodlayıcı çıktısı [7, B, C, gizli]."""
         B, Cin, H, W = tiles.shape
         if (H, W) != (self.eye.height, self.eye.width):
             raise ValueError(f"karo boyutu {(H, W)} ≠ göz boyutu {(self.eye.height, self.eye.width)}")
@@ -556,7 +863,7 @@ class FlyEyeDetector(nn.Module):
         C = self.n_columns
         bmax = max(1, FUSED_ELEMS // (7 * C * Cin * p * p))
         if B > bmax:                                                            # §80b: bellek sınırı
-            return torch.cat([self._encode_views_fused(tiles[i:i + bmax]) for i in range(0, B, bmax)], 1)
+            return torch.cat([self._encode_views_fused(tiles[i:i + bmax], gizli) for i in range(0, B, bmax)], 1)
         g = tiles.reshape(B, Cin, H * W).index_select(2, self._views_index(H, W, tiles.device))
         g = g.reshape(B, Cin, 7, C, p, p).permute(2, 0, 3, 1, 4, 5)           # [7, B, C, Cin, p, p]
         if self.cfg.adapt == "column":                                          # kolon içi uyum (encode ile aynı)
@@ -564,19 +871,71 @@ class FlyEyeDetector(nn.Module):
             sd = g.std((-1, -2), keepdim=True, unbiased=False)
             z = (g - mu) / (sd + nn.functional.softplus(self.adapt_c) + 1e-3)
             g = torch.cat([g, z], dim=3)
+        if gizli:                                                               # §104
+            return self.encoder(g.reshape(7, B, C, -1))
         drive = self.to_photo(self.encoder(g.reshape(7, B, C, -1)))
         if self.eye_visible is not None:
             drive = drive * self.eye_visible[None, None, :, None]
         return drive
 
-    def _act(self, v: torch.Tensor) -> torch.Tensor:
-        """Nöron etkinliği (presinaptik çıkış): relu ya da doymalı relu (G6)."""
-        if self.cfg.act_soft:                                                # H52: dereceli (eşik altında da çıktı)
-            bb = (1 + nn.functional.softplus(self.beta_raw))[self.type_id][:, None]
-            r = nn.functional.softplus(bb * v) / bb
-        else:
-            r = torch.relu(v)
-        return torch.tanh(r) if self.cfg.activation == "sat" else r
+    def _act_prep(self) -> dict | None:
+        """§98: aktivasyonun tip başına parametreleri, nöron başına (ileri geçiş başına bir kez). relu / sat: None."""
+        k, sp = self.cfg.activation, nn.functional.softplus
+        sel = lambda p: self._sel(p, self.type_id)[:, None]
+        if k == "sat_iki":
+            return {"kappa": sel(sp(self.act_kappa_raw))}
+        if k == "sat_tavan":
+            return {"rho": sel(sp(self.act_rho_raw))}
+        if k == "nr":
+            return {"n": sel(1 + sp(self.act_n_raw)), "c": sel(sp(self.act_c_raw))}
+        if k == "sat_bol":
+            return {"sigma": sp(self.act_sigma_raw)[:, None]}                 # havuz tip başına → σ da tip başına
+        return None
+
+    def _act(self, v: torch.Tensor, ap: dict | None = None) -> torch.Tensor:
+        """Nöron etkinliği (presinaptik çıkış): relu ya da doymalı relu (G6); §98 seçenekleri ModelConfig.activation'da."""
+        k = self.cfg.activation
+        if k in ("relu", "sat"):                                             # eski yol, birebir
+            if self.cfg.act_soft:                                            # H52: dereceli (eşik altında da çıktı)
+                bb = (1 + nn.functional.softplus(self.beta_raw))[self.type_id][:, None]
+                r = nn.functional.softplus(bb * v) / bb
+            elif self.cfg.surrogate_gamma > 0 and self.training and self.vekil_carpan > 0:
+                r = _VekilRelu.apply(v, self.cfg.surrogate_gamma * self.vekil_carpan)     # §103 H84
+            else:
+                r = torch.relu(v)
+            return torch.tanh(r) if k == "sat" else r
+        if ap is None:
+            ap = self._act_prep()
+        r = torch.relu(v)
+        if k == "sat_iki":                                                   # hiperpolarizasyon da (işaretli) iletilir
+            return torch.tanh(r) - ap["kappa"] * torch.tanh(torch.relu(-v))
+        if k == "sat_tavan":
+            return ap["rho"] * torch.tanh(r / ap["rho"])
+        if k == "nr":                                                        # (r/c)ⁿ / (1 + (r/c)ⁿ) = σ(n·log(r/c))
+            lx = torch.log((r / ap["c"]).clamp(min=1e-12))
+            return torch.where(r > 0, torch.sigmoid(ap["n"] * lx), torch.zeros_like(r))
+        if k == "sat_bol":                                                   # bölmeli normalizasyon (tip havuzu, karo başına)
+            m = r.new_zeros(self._n_types, r.shape[1]).index_add_(0, self.type_id, r) / self.type_cnt[:, None]
+            return torch.tanh(r / (1 + self._sel(m / ap["sigma"], self.type_id)))
+        raise ValueError(k)
+
+    def _kayit_baglami(self, N: int, B: int, kn: int = 0):
+        """§110 B1: bf16_durum açıksa ve gradyan hesaplanıyorsa, geri yayılım için saklanan nöron durumları ([N, B], fp32) bf16
+        olarak saklanır, geri geçişte fp32'ye döner. İleri geçiş fp32 (çıktı birebir aynı); yalnız gradyan yaklaşık.
+        A1 (kontrol noktası, kn > 0) açıkken devre dışı: kontrol noktası girdileri bf16'ya yuvarlanınca geri geçişteki yeniden
+        hesap başka bir yörüngede ilerliyor, gradyan ~%15 sapıyor (tests/test_110.py, 18.11)."""
+        import contextlib
+        if not (self.bf16_durum and torch.is_grad_enabled() and B > 1) or kn > 0:
+            return contextlib.nullcontext()
+
+        def pack(x):
+            if x.dtype == torch.float32 and x.dim() == 2 and x.shape[0] == N and x.shape[1] == B:
+                return ("bf16", x.to(torch.bfloat16))
+            return x
+
+        def unpack(x):
+            return x[1].to(torch.float32) if isinstance(x, tuple) else x
+        return torch.autograd.graph.saved_tensors_hooks(pack, unpack)
 
     def _adapt(self, x: torch.Tensor) -> torch.Tensor:
         """Fotoreseptör adaptasyonu: (x − yerel ortalama) / (yerel std + c). Pencere ~4 kolon; c öğrenilir."""
@@ -592,8 +951,10 @@ class FlyEyeDetector(nn.Module):
         return (x - mu) / (var.sqrt() + nn.functional.softplus(self.adapt_c) + 1e-3)
 
     def core(self, drive: torch.Tensor, state: torch.Tensor | None = None, steps: int | None = None,
-             record: bool = False, stp_state: torch.Tensor | None = None, return_stp: bool = False):
+             record: bool = False, stp_state: torch.Tensor | None = None, return_stp: bool = False,
+             keep: tuple = ()):
         """drive [B, C, 3] → son durum v [N, B] (ve istenirse her adımın relu(v)'si).
+        §101 H76: keep = (4, 7) → (v, {4: v₄, 7: v₇}) döner (gradyanlı ara durumlar; record / return_stp ile birlikte değil).
         H51 (§61) mikrosakkad: drive [S, B, C, k] verilirse adım t'de drive[min(t, S−1)] kullanılır (girdi adım adım değişir).
         §89 video (H61): state + stp_state verilirse önceki karenin durumundan devam edilir (sıfırlama yok, yalnız sızıntı);
         return_stp=True → (normal çıktı, son STP durumu) döner. Varsayılanlar eski davranışın aynısı."""
@@ -607,9 +968,17 @@ class FlyEyeDetector(nn.Module):
         def inp(d):
             I_ = d.new_zeros(N, B)
             if views:                                                   # H44: her girdi nöronu kendi bakışından
-                I_[self.pr_idx] = d[self.pr_view, :, self.pr_col, self.pr_kind]
+                ham_ = d[self.pr_view, :, self.pr_col, self.pr_kind]
             else:
-                I_[self.pr_idx] = d[:, self.pr_col, self.pr_kind].T
+                ham_ = d[:, self.pr_col, self.pr_kind].T
+            if self.girdi_kayit is not None:                            # §110 Aşama 4: göz parçasının ortalaması
+                self.girdi_kayit["s"] += ham_.detach().sum(1).to(self.girdi_kayit["s"].dtype)
+                self.girdi_kayit["n"] += ham_.shape[1]
+            if self.girdi_ablasyon is not None:
+                ham_ = self.girdi_ablasyon.to(ham_.dtype)[:, None].expand(-1, ham_.shape[1])
+            I_[self.pr_idx] = ham_
+            if self.pr_anahtar is not None:                             # §110 H101: kopyanın göz → girdi nöronu anahtarı
+                I_[self.pr_idx] = I_[self.pr_idx] * self.pr_anahtar[:, None]
             return I_
         I = inp(drive[0] if seq else drive)
         v = drive.new_zeros(N, B) if state is None else state
@@ -628,6 +997,10 @@ class FlyEyeDetector(nn.Module):
             w_pos, w_neg = torch.relu(w), torch.relu(-w)
         else:
             w_t = w.detach()[self.perm_t]                          # transpoz değerleri, ileri geçiş boyunca sabit
+        if cfg.divisive:                                                # §103 H83: |W| ile ikinci seyrek çarpım
+            w_abs = w.abs()
+            w_abs_t = w_abs.detach()[self.perm_t]
+            rho = self._sel(torch.tanh(self.div_rho), self.type_id)[:, None]
         if cfg.fatigue:                                                 # H40: kaynak x (1'den), adaptasyon ad (0'dan)
             U = self._sel(torch.sigmoid(self.fat_u), self.type_id)[:, None]
             tau = self._sel(1 + nn.functional.softplus(self.fat_tau), self.type_id)[:, None]
@@ -640,10 +1013,25 @@ class FlyEyeDetector(nn.Module):
             tau_s = self._sel(1 + nn.functional.softplus(self.stp_tau), self.type_id)[:, None]
             s_stp = torch.zeros_like(v) if stp_state is None else stp_state
         hist = []
-        for t in range(steps or cfg.steps):
-            if seq and 0 < t < drive.shape[0]:
+        kept = {}
+        ap = self._act_prep()                                           # §98 (relu / sat: None)
+        if not cfg.stp:
+            s_stp = None
+        if not cfg.fatigue:
+            x_res = ad = None
+        S_ = drive.shape[0] if seq else 0
+
+        abl, kay = self.ablasyon, self.ort_kayit
+
+        def adim(t, v, I, s_stp, x_res, ad):
+            """Bir zaman adımı (§110: kontrol noktası için ayrı işlev; işlem sırası eskisiyle aynı)."""
+            if abl is not None:                                         # §110 Aşama 4: parça durumu görüntü ortalamasıyla
+                v = v.index_copy(0, abl[0], abl[1][t].to(v.dtype)[:, None].expand(-1, v.shape[1]))
+            if kay is not None:
+                kay["s"][t] += v.detach().sum(1).to(kay["s"].dtype)
+            if seq and 0 < t < S_:
                 I = inp(drive[t])
-            a = self._act(v)
+            a = self._act(v, ap)
             out = a * x_res if cfg.fatigue else a
             if cfg.stp:                                                 # + kolaylaşma (≤ ×2), − yorulma (≥ ×0)
                 out = out * (1 + phi * s_stp).clamp(min=0)
@@ -653,6 +1041,11 @@ class FlyEyeDetector(nn.Module):
             else:
                 rec = _SparseMatmul.apply(w, out, self.crow, self.col, self.crow_t, self.col_t, self.perm_t,
                                           self.post, self.pre, w_t)
+            if cfg.divisive:                                            # E = (S + R)/2, I = (S − R)/2; R − ρ·E·I/(1+I)
+                S = _SparseMatmul.apply(w_abs, out, self.crow, self.col, self.crow_t, self.col_t, self.perm_t,
+                                        self.post, self.pre, w_abs_t)
+                E_, I_ = (S + rec) / 2, (S - rec) / 2
+                rec = rec - rho * E_ * I_ / (1 + I_)
             if g is not None:
                 rec = g * rec
             if cfg.modulators:                                          # H45: hacim iletimi, karo başına
@@ -667,8 +1060,37 @@ class FlyEyeDetector(nn.Module):
             v = (1 - lam) * v + lam * (rec + b + I)
             if cfg.noise_sigma > 0 and self.training:                   # H43: stokastik rezonans
                 v = v + cfg.noise_sigma * torch.randn_like(v)
-            if record:
-                hist.append(torch.relu(v).detach())
+            return v, I, s_stp, x_res, ad
+
+        T_ = steps or self.adim_override or cfg.steps
+        kn = self.kn_adim if (self.kn_adim > 0 and torch.is_grad_enabled() and not record and not keep) else 0
+        with self._kayit_baglami(N, B, kn):                             # §110 B1: saklanan durumlar bf16 (açıksa; A1 yokken)
+            if kn:                                                      # §110 A1: kn adımda bir kayıt, arası yeniden hesap
+                from torch.utils.checkpoint import checkpoint
+                t0 = 0
+                while t0 < T_:
+                    t1 = min(T_, t0 + kn)
+
+                    def grup(v, I, s_stp, x_res, ad, a_=t0, b_=t1):
+                        for tt in range(a_, b_):
+                            v, I, s_stp, x_res, ad = adim(tt, v, I, s_stp, x_res, ad)
+                        return v, I, s_stp, x_res, ad
+                    v, I, s_stp, x_res, ad = checkpoint(grup, v, I, s_stp, x_res, ad, use_reentrant=False)
+                    t0 = t1
+            else:
+                for t in range(T_):
+                    v, I, s_stp, x_res, ad = adim(t, v, I, s_stp, x_res, ad)
+                    if record:
+                        hist.append(torch.relu(v).detach())
+                    if keep and t + 1 in keep:                          # §101 H76
+                        kept[t + 1] = v
+        if abl is not None:                                             # §110 Aşama 4: son durum da (okuma bunu okur)
+            v = v.index_copy(0, abl[0], abl[1][T_].to(v.dtype)[:, None].expand(-1, v.shape[1]))
+        if kay is not None:
+            kay["s"][T_] += v.detach().sum(1).to(kay["s"].dtype)
+            kay["n"] += B
+        if keep:
+            return v, kept
         if return_stp:
             return ((v, hist) if record else v), (s_stp if cfg.stp else None)
         return (v, hist) if record else v
@@ -697,8 +1119,8 @@ class FlyEyeDetector(nn.Module):
                 hist.append(torch.relu(v).detach())
         return (v, hist) if record else v
 
-    def readout(self, v: torch.Tensor, bridge: torch.Tensor | None = None) -> torch.Tensor:
-        """v [N, B] (ya da d > 1 için [N, d, B]) → özellikler [B, C, F]."""
+    def readout(self, v: torch.Tensor, bridge: torch.Tensor | None = None, kept: dict | None = None) -> torch.Tensor:
+        """v [N, B] (ya da d > 1 için [N, d, B]) → özellikler [B, C, F]. §101 H76: kept = {adım: v_adım} (k@adım grupları)."""
         a = torch.relu(v) if self.cfg.readout == "relu" else v
         if a.dim() == 3:
             N, d, B = a.shape
@@ -708,6 +1130,17 @@ class FlyEyeDetector(nn.Module):
             parts = [fc.reshape(B, self.n_columns, -1), fo.reshape(B, self.n_columns, -1)]
             return torch.cat(parts + ([bridge] if bridge is not None else []), dim=-1)
         B = a.shape[1]
+        if self.cfg.readout_sets != "kv" or self.readout_steps_ek:            # §98 / §101: gruplar k, v, m, i, k@adım
+            mm = {"k": "rc", "v": "ro", "m": "rm", "i": "ri"}
+            parca = []
+            for g in self.feature_groups:
+                if "@" in g:
+                    x = kept[int(g.split("@")[1])]
+                    src = torch.relu(x) if self.cfg.readout == "relu" else x
+                    parca.append(self._readout_mm("rc", src).reshape(self.n_columns, -1, B).permute(2, 0, 1))
+                else:
+                    parca.append(self._readout_mm(mm[g], a).reshape(self.n_columns, -1, B).permute(2, 0, 1))
+            return torch.cat(parca, dim=-1)
         fc = self._readout_mm("rc", a)                                        # [C·n_ct, B]
         fo = self._readout_mm("ro", a)                                        # [C·n_ot, B]
         fc = fc.reshape(self.n_columns, -1, B).permute(2, 0, 1)
@@ -727,8 +1160,50 @@ class FlyEyeDetector(nn.Module):
             bridge = bridge * keep / (1 - self.cfg.bridge_drop)
         if self.cfg.superposition or self.cfg.microsaccade > 0:
             drive = self.drive(tiles)
+        if self.readout_steps_ek:                                            # §101 H76: ara adımlar da okunur
+            v, kept = self.core(drive, state, keep=tuple(self.readout_steps_ek))
+            if not torch.is_grad_enabled():
+                p = READOUT_CHUNK
+                out = torch.cat([self.head_forward(self.readout(
+                    v[:, i:i + p].contiguous(), None, {x: s[:, i:i + p].contiguous() for x, s in kept.items()}))
+                    for i in range(0, v.shape[1], p)], 0)
+                return self._pack(out, v)
+            return self._pack(self.head_forward(self.readout(v, None, kept)), v)
+        if self.maske_kod is not None and self.training:                     # §106 H90: maskeli kolon tahmini
+            drive, maske, hedef = self._kolon_maskele(drive)
+            v = self.core(drive, state)
+            f = self.readout(v, bridge)
+            if maske.any():
+                tah = self.maske_kod(f[..., :self.maske_kod[0].normalized_shape[0]])
+                self._aux_kayip = self.cfg.masked_aux * nn.functional.mse_loss(tah[maske], hedef[maske])
+            return self._pack(self.head_forward(f), v)
         v = self.core(drive, state)
+        if self.cfg.readout_sets != "kv" and not torch.is_grad_enabled():   # §98: geniş okuma (merkez 1.777 özellik)
+            p = READOUT_CHUNK                                                # değerlendirmede 256 karoda ~12 GB açıyordu;
+            out = torch.cat([self.head_forward(self.readout(v[:, i:i + p].contiguous(), None))   # karolar bağımsız →
+                             for i in range(0, v.shape[1], p)], 0)                                 # sonuç aynı
+            return self._pack(out, v)
         return self._pack(self.head_forward(self.readout(v, bridge)), v)     # [B, C, 5|6]
+
+    def _kolon_maskele(self, drive: torch.Tensor):
+        """§106 H90: karoların dörtte birinde kolonların ~%25'i (1–7 kolonluk öbekler) sıfırlanır. drive [8, B, C, k] (süperpozisyon).
+        Döner: maskeli sürüş, maske [B, C], hedef = maskesiz merkez bakış sürüşü [B, C, k] (gradyansız)."""
+        _, B, C, _ = drive.shape
+        dev = drive.device
+        hedef = drive[0].detach()
+        sec = torch.rand(B, device=dev) < 0.25
+        nb = getattr(self, "_mk_nb", None)
+        if nb is None or nb.device != dev:
+            nb1 = torch.as_tensor(self.eye.neighbors())
+            if self.n_eyes == 2:
+                Ce = self.n_eye_columns
+                nb1 = torch.cat([nb1, torch.where(nb1 >= 0, nb1 + Ce, nb1)])
+            self._mk_nb = nb = torch.where(nb1 >= 0, nb1, torch.full_like(nb1, C)).to(dev)
+        tohum = torch.rand(B, C, device=dev) < 0.07
+        tp = torch.cat([tohum, torch.zeros(B, 1, dtype=torch.bool, device=dev)], 1)
+        komsu = (tp[:, nb] & (torch.rand(B, C, 6, device=dev) < 0.5)).any(-1)    # tohumun komşusu yarı olasılıkla öbeğe
+        maske = (tohum | komsu) & sec[:, None]
+        return drive * (~maske)[None, :, :, None], maske, hedef
 
     def drive(self, tiles: torch.Tensor) -> torch.Tensor:
         """İleri geçişin çekirdeğe verdiği sürüş (§71: homeostaz ölçümü, teşhis araçları ve görselleştirici de bunu
@@ -738,6 +1213,8 @@ class FlyEyeDetector(nn.Module):
             from .microsaccade import offsets, shift
             amp = self.cfg.microsaccade
             return torch.stack([self.encode_views(shift(tiles, dy, dx, amp)) for dy, dx in offsets(self.cfg.steps, amp)])
+        if self.faz_delta is not None:                                       # §104 H79: faz kodlu giriş [T, 8, B, C, k]
+            return self._faz_surus(tiles)
         if self.cfg.superposition:                                           # H44 (eski davranış: mikrosakkad yok)
             return self.encode_views(tiles)
         if self.cfg.microsaccade > 0:                                        # H51: adım adım titreşen girdi

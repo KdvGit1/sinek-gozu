@@ -4,7 +4,7 @@ alır (~0,2 MB). Konnektomdan türetilen sabit tamponlar (seyrek bağlantı matr
 data/connectome/processed/ altındaki işlenmiş konnektomdan yeniden kurulur; sonuç kontrol noktasıyla birebir aynıdır.
 
 Kullanım:
-  py -3 tools/agirlik.py disa-aktar results/flybrain/uzun_75/best.pt agirliklar/uzun_75_termal.pt
+  py -3 tools/agirlik.py disa-aktar results/flybrain/h111/M_t3_bud/best.pt agirliklar/M_t3_bud_termal.pt
   py -3 tools/agirlik.py dogrula agirliklar/uzun_75_termal.pt results/flybrain/uzun_75/best.pt
 Python'dan:
   from tools.agirlik import yukle
@@ -57,7 +57,8 @@ def dogrula(sikistirilmis: str | Path, kontrol_noktasi: str | Path) -> float:
     a.eval()
     b = yukle(sikistirilmis, "cpu")
     g = torch.Generator().manual_seed(0)
-    x = torch.rand(2, a.cfg.in_channels, a.eye.height, a.eye.width, generator=g)
+    gor = getattr(getattr(a, "yapi", None), "gorunum", None) or []          # çok ölçekli beyin: girdide ek ölçek görünümleri
+    x = torch.rand(2, a.cfg.in_channels * (1 + len(gor)), a.eye.height, a.eye.width, generator=g)
     oa, ob = a(x), b(x)
     return max(float((oa[k] - ob[k]).abs().max()) for k in ("heat", "offset", "logsize"))
 

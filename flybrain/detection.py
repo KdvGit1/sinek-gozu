@@ -37,8 +37,12 @@ class TargetBuilder:
                      "box"    — kutunun içine düşen bütün kolonlarda eğitilir (her kolon kendi merkezine göre ofset).
         30.09.2026 teşhisi: tespitlerin ~%50'si merkez kolondan değil komşudan çıkıyordu; "center" modunda o komşunun
         boyut/ofset tahmini hiç eğitilmemiş oluyordu. "box" modunda __call__ 4. çıktı olarak regresyon maskesi döner."""
-        if reg_mode not in ("center", "box"):
-            raise ValueError("reg_mode: center | box")
+        if reg_mode not in ("center", "box", "yakin"):
+            raise ValueError("reg_mode: center | box | yakin")
+        if reg_mode == "yakin" and quality:
+            raise ValueError("reg_mode=yakin kalite dalıyla birlikte kullanılmaz")
+        # §101 H77a "yakin": ısı hedefi ≥ q_min olan her kolon en yakın kutunun ofset / boyutunu kendi merkezine göre öğrenir;
+        # 4. çıktı kayan noktalı ağırlık (o kolonun ısı hedefi), kayıp bununla ağırlıklı (merkez7p2 kod çözmesiyle tutarlı)
         self.eye = eye
         self.cmap = column_map(eye)
         self.centers = torch.as_tensor(eye.centers(), dtype=torch.float32)    # [C, 2] (y, x)
@@ -47,8 +51,10 @@ class TargetBuilder:
         self.reg_mode = reg_mode
         self.quality, self.q_min = quality, q_min
 
-    def __call__(self, boxes_per_tile: list[torch.Tensor]):
+    def __call__(self, boxes_per_tile: list[torch.Tensor], ignore_per_tile: list[torch.Tensor] | None = None):
         """boxes_per_tile: her karo için [M, 4] (y, x, h, w), karo koordinatında.
+        ignore_per_tile (§102 H78): "yok say" kutuları; içlerindeki (p/2 paylı) kolonlarda ısı hedefi −1 olur (pozitif ya da
+        geçerli bir kutunun ısısı ≥ 0,3 olan kolonlar hariç) → odak kaybı oraları saymaz. Yoksa davranış birebir aynı.
         Döner: heat [B, C], reg [B, C, 4] (dy, dx, log h, log w), pos [B, C] bool
                (+ reg_mode="box" ise regm [B, C] bool: boyut/ofset eğitilecek kolonlar)
                (+ quality=True ise her zaman 6'lı: heat, reg, pos, regm, qreg [B, C, 4], qm [B, C] bool —
@@ -59,8 +65,9 @@ class TargetBuilder:
         reg = torch.zeros(B, C, 4)
         pos = torch.zeros(B, C, dtype=torch.bool)
         regm = torch.zeros(B, C, dtype=torch.bool)
+        yakin = self.reg_mode == "yakin"
         qreg = torch.zeros(B, C, 4) if self.quality else None
-        qbest = torch.zeros(B, C) if self.quality else None
+        qbest = torch.zeros(B, C) if (self.quality or yakin) else None
         cy_c, cx_c = self.centers[:, 0], self.centers[:, 1]
         for b, boxes in enumerate(boxes_per_tile):
             if self.reg_mode == "box" and len(boxes):
@@ -89,6 +96,14 @@ class TargetBuilder:
                 sigma = max(self.sigma_min, self.sigma_scale * float(np.sqrt(h * w)))
                 g = torch.exp(-d2 / (2 * sigma ** 2))
                 heat[b] = torch.maximum(heat[b], g)
+                if yakin:                                       # §101 H77a
+                    g = g.clone()
+                    g[col] = 1.0
+                    m = (g >= self.q_min) & (g > qbest[b])
+                    qbest[b, m] = g[m]
+                    reg[b, m] = torch.stack([(cy - cy_c[m]) / p, (cx - cx_c[m]) / p,
+                                             torch.full_like(cy_c[m], np.log(max(h, 1) / p)),
+                                             torch.full_like(cy_c[m], np.log(max(w, 1) / p))], 1)
                 if self.quality:
                     g = g.clone()
                     g[col] = 1.0
@@ -102,18 +117,47 @@ class TargetBuilder:
                 if self.reg_mode == "center":
                     reg[b, col] = torch.tensor([(cy - self.centers[col, 0]) / p, (cx - self.centers[col, 1]) / p,
                                                 np.log(max(h, 1) / p), np.log(max(w, 1) / p)])
+        if ignore_per_tile is not None:                         # §102 H78: yok say bölgeleri
+            for b, ign in enumerate(ignore_per_tile):
+                for y, x, h, w in ign.tolist():
+                    m = (cy_c >= y - p / 2) & (cy_c < y + h + p / 2) & (cx_c >= x - p / 2) & (cx_c < x + w + p / 2)
+                    m &= ~pos[b] & (heat[b] < 0.3)
+                    heat[b, m] = -1.0
         if self.quality:
             return heat, reg, pos, (regm if self.reg_mode == "box" else pos.clone()), qreg, qbest > 0
+        if yakin:
+            return heat, reg, pos, qbest
         if self.reg_mode == "box":
             return heat, reg, pos, regm
         return heat, reg, pos
 
 
-def focal_loss(logits: torch.Tensor, heat: torch.Tensor, pos: torch.Tensor, alpha: float = 2, beta: float = 4):
-    """CenterNet odak kaybı (pozitif sayısına bölünmüş)."""
+def yumusak_isi(tb: "TargetBuilder", boxes_scores: list) -> torch.Tensor:
+    """§105 H88: karo başına öğretmen tespitleri [(kutular [K, 4], skorlar [K])] → [B, C] max(skor × Gauss) (ısı hedefiyle
+    aynı Gauss genişliği)."""
+    B, C = len(boxes_scores), tb.eye.n_columns
+    out = torch.zeros(B, C)
+    for b, (bx, sc) in enumerate(boxes_scores):
+        for (y, x, h, w), s in zip(bx.tolist(), sc.tolist()):
+            cy, cx = y + h / 2, x + w / 2
+            d2 = ((tb.centers - torch.tensor([cy, cx])) ** 2).sum(1)
+            sigma = max(tb.sigma_min, tb.sigma_scale * float(np.sqrt(max(h * w, 1e-6))))
+            out[b] = torch.maximum(out[b], s * torch.exp(-d2 / (2 * sigma ** 2)))
+    return out
+
+
+def focal_loss(logits: torch.Tensor, heat: torch.Tensor, pos: torch.Tensor, alpha: float = 2, beta: float = 4,
+               norm=None):
+    """CenterNet odak kaybı (pozitif sayısına bölünmüş). §105 H89c: norm verilirse (ör. pozitif sayısının üstel ortalaması)
+    yığının pozitif sayısı yerine ona bölünür."""
     p = torch.sigmoid(logits).clamp(1e-6, 1 - 1e-6)
     pos_l = -((1 - p) ** alpha) * torch.log(p) * pos
-    neg_l = -((1 - heat) ** beta) * (p ** alpha) * torch.log(1 - p) * (~pos)
+    if (heat < 0).any():                                               # §102 H78: ısı −1 = yok say (kayıp yok)
+        neg_l = -((1 - heat.clamp(min=0)) ** beta) * (p ** alpha) * torch.log(1 - p) * (~pos & (heat >= 0))
+    else:
+        neg_l = -((1 - heat) ** beta) * (p ** alpha) * torch.log(1 - p) * (~pos)
+    if norm is not None:
+        return (pos_l.sum() + neg_l.sum()) / norm
     return (pos_l.sum() + neg_l.sum()) / pos.sum().clamp(min=1)
 
 
@@ -137,15 +181,16 @@ def local_iou(off: torch.Tensor, logsize: torch.Tensor, reg: torch.Tensor, giou:
 def detection_loss(out: dict, heat: torch.Tensor, reg: torch.Tensor, pos: torch.Tensor,
                    w_offset: float = 1.0, w_size: float = 0.5, regm: torch.Tensor | None = None,
                    w_giou: float = 0.0, qreg: torch.Tensor | None = None, qm: torch.Tensor | None = None,
-                   w_quality: float = 1.0) -> dict:
+                   w_quality: float = 1.0, pos_norm=None, reg_norm=None, q_norm=None) -> dict:
     """regm: boyut/ofset kaybının hesaplanacağı kolonlar (TargetBuilder reg_mode="box"); verilmezse pos.
     w_giou > 0 (H3): aynı kolonlarda ek olarak 1 − GIoU (örtüşme doğrudan optimize edilir).
-    qreg/qm (H4): kalite dalı; hedef = o kolonun tahmin kutusunun (gradyansız) gerçek kutuyla IoU'su."""
+    qreg/qm (H4): kalite dalı; hedef = o kolonun tahmin kutusunun (gradyansız) gerçek kutuyla IoU'su.
+    reg_norm / q_norm (§110 A2): kutu / kalite kaybının böleni dışarıdan (mikro yığında yığının tamamının sayısı); None = eski."""
     dev = out["heat"].device
     heat, reg, pos = heat.to(dev), reg.to(dev), pos.to(dev)
     rm = pos if regm is None else regm.to(dev)
-    l_heat = focal_loss(out["heat"], heat, pos)
-    n = rm.sum().clamp(min=1)
+    l_heat = focal_loss(out["heat"], heat, pos, norm=pos_norm)
+    n = rm.sum().clamp(min=1) if reg_norm is None else reg_norm
     l_off = (nn.functional.l1_loss(out["offset"], reg[..., :2], reduction="none").sum(-1) * rm).sum() / n
     l_size = (nn.functional.l1_loss(out["logsize"], reg[..., 2:], reduction="none").sum(-1) * rm).sum() / n
     total = l_heat + w_offset * l_off + w_size * l_size
@@ -157,7 +202,7 @@ def detection_loss(out: dict, heat: torch.Tensor, reg: torch.Tensor, pos: torch.
         with torch.no_grad():
             tq = local_iou(out["offset"], out["logsize"].clamp(-6, 6), qreg)
         lq = nn.functional.binary_cross_entropy_with_logits(out["quality"], tq, reduction="none")
-        total = total + w_quality * (lq * qm).sum() / qm.sum().clamp(min=1)
+        total = total + w_quality * (lq * qm).sum() / (qm.sum().clamp(min=1) if q_norm is None else q_norm)
     return {"total": total, "heat": l_heat.detach(), "offset": l_off.detach(), "size": l_size.detach()}
 
 
@@ -215,14 +260,32 @@ class BilateralTargets:
         self.tb, self.width = tb, width
         self.visible = None if visible is None else visible.bool().cpu()
 
-    def __call__(self, boxes_per_tile: list[torch.Tensor]):
-        flipped = []
-        for bx in boxes_per_tile:
+    def yumusak(self, boxes_scores: list) -> torch.Tensor:
+        """§105 H88: [B, 2C] öğretmen yumuşak ısısı; sol göz aynalanmış kutulardan."""
+        sag = yumusak_isi(self.tb, boxes_scores)
+        ay = []
+        for bx, sc in boxes_scores:
             f = bx.clone()
             if len(f):
                 f[:, 1] = self.width - f[:, 1] - f[:, 3]
-            flipped.append(f)
-        r, l = self.tb(boxes_per_tile), self.tb(flipped)
+            ay.append((f, sc))
+        return torch.cat([sag, yumusak_isi(self.tb, ay)], dim=1)
+
+    def __call__(self, boxes_per_tile: list[torch.Tensor], ignore_per_tile: list[torch.Tensor] | None = None):
+        def ayna(lst):
+            out_ = []
+            for bx in lst:
+                f = bx.clone()
+                if len(f):
+                    f[:, 1] = self.width - f[:, 1] - f[:, 3]
+                out_.append(f)
+            return out_
+        flipped = ayna(boxes_per_tile)
+        self._ayna = ayna
+        if ignore_per_tile is None:
+            r, l = self.tb(boxes_per_tile), self.tb(flipped)
+        else:                                                           # §102 H78
+            r, l = self.tb(boxes_per_tile, ignore_per_tile), self.tb(flipped, ayna(ignore_per_tile))
         out = []
         for a, b in zip(r, l):
             t = torch.cat([a, b], dim=1)
